@@ -1,10 +1,17 @@
 // Pure helpers, kept apart so they can be tested without a terminal or a browser.
 
+import os from 'node:os';
+import path from 'node:path';
+import { pathToFileURL } from 'node:url';
+
 /** What someone typed in the address bar, as a URL. */
 export function normalizeUrl(input) {
   const s = input.trim();
   if (!s) return null;
   if (/^(https?|file|about|chrome|data|view-source|blob):/i.test(s)) return s;
+  // A file of this computer, by its path: Chrome shows a PDF, a picture or a page by itself.
+  if (/^~(\/|$)/.test(s)) return pathToFileURL(path.join(os.homedir(), s.slice(1))).href;
+  if (s.startsWith('/')) return pathToFileURL(s).href;
   if (/\s/.test(s)) return 'https://www.google.com/search?q=' + encodeURIComponent(s);
   if (/^(localhost|127\.0\.0\.1|\[::1\])(:\d+)?(\/|$)/i.test(s) || /^\d+\.\d+\.\d+\.\d+(:\d+)?(\/|$)/.test(s)) return 'http://' + s;
   if (/^[^\s/]+\.[^\s/.]+(:\d+)?(\/|$)/.test(s) || /^[^\s/:]+:\d+(\/|$)/.test(s)) return (/:\d+(\/|$)/.test(s) && !s.includes('.') ? 'http://' : 'https://') + s;

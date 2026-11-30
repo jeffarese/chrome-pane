@@ -13,6 +13,8 @@ what follows holds all the same, and asking first matters more.
   When the user asks you to work without a pane, `chrome-pane open --hidden <url>`: a hidden tab
   of their Chrome, which every command works on the same. With no Herdr, Rex or Tern to open a
   pane in, `open` does that by itself.
+  `open` also shows a file of this computer by its path (`/abs/x.pdf`, `~/x.pdf`, `./x.png`):
+  a PDF, a picture, an HTML or text file. Chrome's PDF viewer is not a page: wait a few seconds, then read it with a `shot`.
 - **Look:** `chrome-pane snapshot` lists the controls in view; `--all` the whole page; `--in e40`
   one part; `--text` adds the text; `--urls` the links' addresses. `chrome-pane find <text>`
   searches the whole page: a table's cell comes with its row, a section with its controls.

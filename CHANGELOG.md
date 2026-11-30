@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- Local files: type a path in the bar (`/Users/me/report.pdf`, `~/report.pdf`) and Chrome shows
+  it, a PDF in its own viewer. `chrome-pane open <path>` does the same for an agent, but only for
+  a file that exists and is of a kind Chrome shows (PDF, picture, HTML, text), followed through
+  links to its real path; every other file: address is still refused.
+
 - An agent can work with no pane: `chrome-pane open --hidden <url>` drives a hidden tab, a
   tab of the person's Chrome opened behind the others and shown in no pane, with every command
   as on a pane.

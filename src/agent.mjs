@@ -13,7 +13,8 @@
 import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
+import os from 'node:os';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { canConnect } from './bridge.mjs';
 import { connect } from './cdp.mjs';
 import { hostOf } from './hosts.mjs';
@@ -87,10 +88,34 @@ export function words(line) {
   return out;
 }
 
-/** Only the web: an agent has no business with file:, chrome: or javascript: addresses. */
-export function webAddress(input) {
+/** The kinds of file Chrome shows by itself: documents, pictures, pages and plain text. */
+const SHOWN = new Set(['.pdf', '.png', '.jpg', '.jpeg', '.gif', '.webp', '.avif', '.bmp', '.ico', '.svg', '.html', '.htm', '.txt', '.md', '.json', '.csv', '.log', '.xml']);
+
+/**
+ * A file of this computer that Chrome shows, as a file: address. Only one that is there, by
+ * its real path (a link is followed first, so a.pdf that points at a key is refused), and only of
+ * the kinds in SHOWN: never a folder, a key or a database.
+ */
+export function fileAddress(s, cwd = process.cwd()) {
+  let p;
+  if (/^file:/i.test(s)) { try { p = fileURLToPath(s); } catch { throw new Fail(`not a file of this computer: ${s}`); } }
+  else p = /^~(\/|$)/.test(s) ? path.join(os.homedir(), s.slice(1)) : path.resolve(cwd, s);
+  let real;
+  try { real = fs.realpathSync(p); } catch { throw new Fail(`no such file: ${p}`); }
+  if (!fs.statSync(real).isFile()) throw new Fail(`not a file: ${p}`);
+  const kind = path.extname(real).toLowerCase();
+  if (!SHOWN.has(kind)) throw new Fail(`open shows files of these kinds only: ${[...SHOWN].join(' ')}; not ${kind || 'one without an extension'}`);
+  return pathToFileURL(real).href;
+}
+
+/**
+ * The web, and files Chrome shows (a PDF, a picture) by their path: an agent has no business
+ * with chrome:, javascript: or data: addresses, nor with any other file.
+ */
+export function webAddress(input, cwd) {
   const s = String(input ?? '').trim();
   if (!s) throw new Fail('open needs an address');
+  if (/^(file:|\/|~(\/|$)|\.\.?\/)/i.test(s)) return fileAddress(s, cwd);
   if (s === 'about:blank') return s;
   const local = /^(localhost|127\.0\.0\.1|\[::1\])(:\d+)?(\/|$)/i.test(s);
   const withScheme = /^[a-z][a-z0-9+.-]*:\/\//i.test(s) ? s : /^[a-z][a-z0-9+.-]*:(?!\d)/i.test(s) ? s : `${local ? 'http' : 'https'}://${s}`;

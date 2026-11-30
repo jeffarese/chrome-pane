@@ -401,7 +401,7 @@ filled e12 "Email"
 
 | Command | What it prints |
 | --- | --- |
-| `open <url>`, `back`, `forward`, `reload` | The page it lands on. `reload` is refused on the answer to a sent form, which it would send again, unless it is `reload --resend`. |
+| `open <url>`, `back`, `forward`, `reload` | The page it lands on. `open` also takes the path of a PDF, picture, HTML or text file of this computer. `reload` is refused on the answer to a sent form, which it would send again, unless it is `reload --resend`. |
 | `snapshot` | The controls in view under their sections and headings, each with a ref. `--all` the whole page, `--in <ref>` one part, `--text` with the text, `--urls` with the links' addresses. |
 | `find <text>` | The elements that have it, and whether each is in view, above or below. A cell of a table comes with its row, a named section with the controls in it, and look-alikes with what each is under. |
 | `read [ref\|css]` | The main text, or one part's. `--table` a table as rows. |

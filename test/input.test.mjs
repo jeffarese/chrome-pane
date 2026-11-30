@@ -1,3 +1,4 @@
+import os from 'node:os';
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { InputParser } from '../src/input.mjs';
@@ -63,6 +64,8 @@ test('addresses', () => {
   assert.equal(normalizeUrl('how to tie a knot'), 'https://www.google.com/search?q=how%20to%20tie%20a%20knot');
   assert.equal(normalizeUrl('kittens'), 'https://www.google.com/search?q=kittens');
   assert.equal(normalizeUrl('  '), null);
+  assert.equal(normalizeUrl('/home/me/My Doc.pdf'), 'file:///home/me/My%20Doc.pdf');
+  assert.equal(normalizeUrl('~/a.pdf'), 'file://' + os.homedir() + '/a.pdf');
 });
 
 test('text that fits a bar', () => {
