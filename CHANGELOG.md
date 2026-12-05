@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- Heavy pages (Google Cloud Console and the like) no longer drop the connection: the bridge
+  speaks plain, uncompressed WebSocket to Chrome, so a reply past 4 MB no longer ends it with
+  1006. On macOS, the bridge brings Chrome to the front when its “Allow remote debugging?” prompt
+  waits behind other windows, and the waiting message says to look for it. A pane resized or
+  switched while it starts no longer races its own frames, and a `DevToolsActivePort` the
+  process may not read is named in the error.
+
 - Local files: type a path in the bar (`/Users/me/report.pdf`, `~/report.pdf`) and Chrome shows
   it, a PDF in its own viewer. `chrome-pane open <path>` does the same for an agent, but only for
   a file that exists and is of a kind Chrome shows (PDF, picture, HTML, text), followed through

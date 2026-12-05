@@ -83,6 +83,8 @@ export class Viewer {
     this.cache = new Map();      // a frame's hash -> the image of it the terminal still holds
     this.res = 'full';           // the size Chrome is asked for frames at: full, or half while the page moves
     this.resAt = 0;              // when that was last changed
+    this.castSeq = 0;            // supersedes in-flight cast() calls when resized or re-attached
+    this.framesLock = Promise.resolve(); // serializes Page.stopScreencast -> Page.startScreencast
     this.flat = false;           // Chrome's full-size frames have no more pixels than the half-size ones
     this.gen = 0;                // counts the pictures Chrome sent
     this.lastHash = null;
@@ -199,10 +201,11 @@ export class Viewer {
     try {
       this.cdp = await connect(this.opts);
     } catch (e) { return this.fail(e.message); }
-    this.cdp.on('bridge', (state) => { if (state === 'waiting') this.say('Waiting for Chrome: accept its “Allow remote debugging?” prompt.'); });
+    const waitMsg = 'Waiting for Chrome: accept its “Allow remote debugging?” prompt.\nIf you do not see it, switch to Chrome — it can open behind other windows.';
+    this.cdp.on('bridge', (state) => { if (state === 'waiting') this.say(waitMsg); });
     this.cdp.on('close', (why) => this.fail(why || 'The connection to Chrome ended.'));
     this.cdp.on('event', (method, params, sid) => this.onEvent(method, params, sid));
-    if (this.cdp.state === 'waiting') this.say('Waiting for Chrome: accept its “Allow remote debugging?” prompt.');
+    if (this.cdp.state === 'waiting') this.say(waitMsg);
     try { await this.cdp.ready(); } catch (e) { return this.fail(e.message); }
     await this.cdp.send('Target.setDiscoverTargets', { discover: true });
     // The tabs Chrome already told this connection about are not announced again: counted now.
@@ -453,6 +456,7 @@ export class Viewer {
   async cast() {
     const sid = this.tab?.sid;
     if (!sid) return;
+    const seq = ++this.castSeq;
     const a = this.area();
     this.castFor = this.sizeKey();
     try {
@@ -463,7 +467,9 @@ export class Viewer {
         await this.cdp.send('Emulation.setDeviceMetricsOverride', { width: points.w, height: points.h, deviceScaleFactor: this.scale, mobile: false }, sid);
         if (this.tab?.sid === sid) this.tab.points = points;
       }
+      if (this.castSeq !== seq || this.tab?.sid !== sid) return;
       await this.refreshView();
+      if (this.castSeq !== seq || this.tab?.sid !== sid) return;
       clearTimeout(this.restTimer);
       this.debug?.('cast', a.pxW, a.pxH, this.term.cols, this.term.rows);
       this.w(this.forget(true));
@@ -473,7 +479,8 @@ export class Viewer {
       this.heavy = false;
       // A page just opened or resized is shown sharp first; frames shrink once it moves.
       await this.frames(this.motion < 1 && this.quality === 'fast' ? 'half' : 'full', sid);
-    } catch (e) { if (this.tab?.sid === sid) this.say(`Chrome refused: ${e.message}`); return; }
+    } catch (e) { if (this.tab?.sid === sid && this.castSeq === seq) this.say(`Chrome refused: ${e.message}`); return; }
+    if (this.castSeq !== seq || this.tab?.sid !== sid) return;
     // No frame after a moment: Chrome draws only the tab in front of a window it can see.
     const asked = (this.castAt = Date.now());
     setTimeout(async () => {
@@ -484,13 +491,20 @@ export class Viewer {
   }
 
   /** (Re)starts Chrome's frames of the tab at the pane's full size, or at the share moving frames use. */
-  async frames(res, sid = this.tab?.sid) {
-    const a = this.area(), m = res === 'half' ? this.motion : 1;
-    this.res = res;
-    this.resAt = Date.now();
-    this.debug?.('frames', res);
-    await this.cdp.send('Page.stopScreencast', {}, sid).catch(() => {});
-    await this.cdp.send('Page.startScreencast', { format: 'png', maxWidth: Math.round(a.pxW * m), maxHeight: Math.round(a.pxH * m), everyNthFrame: 1 }, sid);
+  frames(res, sid = this.tab?.sid) {
+    const run = async () => {
+      if (!sid || this.tab?.sid !== sid) return;
+      const a = this.area(), m = res === 'half' ? this.motion : 1;
+      this.res = res;
+      this.resAt = Date.now();
+      this.debug?.('frames', res);
+      await this.cdp.send('Page.stopScreencast', {}, sid).catch(() => {});
+      if (this.tab?.sid !== sid) return;
+      await this.cdp.send('Page.startScreencast', { format: 'png', maxWidth: Math.round(a.pxW * m), maxHeight: Math.round(a.pxH * m), everyNthFrame: 1 }, sid);
+    };
+    const next = this.framesLock.then(run, run);
+    this.framesLock = next.catch(() => {});
+    return next;
   }
 
   /**
@@ -615,7 +629,12 @@ export class Viewer {
     this.w(`\x1b[?2026h${this.forget()}\x1b[0m\x1b[2J`);
     this.geom = null;
     this.drawBar();
-    if (this.mode === 'message') this.w(`\x1b[3;3H${fit(this.message, this.term.cols - 4)}`);
+    if (this.mode === 'message') {
+      const lines = String(this.message).split('\n');
+      for (let i = 0; i < lines.length && i + 3 <= this.term.rows; i++) {
+        this.w(`\x1b[${3 + i};3H${fit(lines[i], this.term.cols - 4)}`);
+      }
+    }
     else this.drawTabs();
     this.w('\x1b[?2026l');
   }

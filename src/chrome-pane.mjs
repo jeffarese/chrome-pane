@@ -191,7 +191,7 @@ async function main() {
 
   if (cmd === 'tabs') {
     const cdp = await connect(o);
-    if (cdp.state === 'waiting') console.error('Waiting for Chrome: accept its “Allow remote debugging?” prompt.');
+    if (cdp.state === 'waiting') console.error('Waiting for Chrome: accept its “Allow remote debugging?” prompt (switch to Chrome if it opened behind other windows).');
     await cdp.ready();
     const { targetInfos } = await cdp.send('Target.getTargets');
     const pages = targetInfos.filter((t) => t.type === 'page' && !/^(devtools|chrome-extension|chrome-untrusted):/.test(t.url));

@@ -38,13 +38,16 @@ export function chromeWsUrl(opts = {}) {
   // The newest file: a browser that crashed leaves its own behind, and the one running now
   // wrote later.
   let best = null;
+  let denied = null;
   for (const dir of dirs) {
     let text, at;
     const file = path.join(dir, 'DevToolsActivePort');
-    try { text = fs.readFileSync(file, 'utf8'); at = fs.statSync(file).mtimeMs; } catch { continue; }
+    try { text = fs.readFileSync(file, 'utf8'); at = fs.statSync(file).mtimeMs; }
+    catch (e) { if (e?.code === 'EPERM' || e?.code === 'EACCES') denied ??= { file, code: e.code }; continue; }
     const [port, wsPath] = text.trim().split('\n');
     if (/^\d+$/.test(port) && wsPath && (!best || at > best.at)) best = { at, url: `ws://127.0.0.1:${port}${wsPath}` };
   }
   if (best) return best.url;
+  if (denied) throw new Error(`Cannot read ${denied.file} (${denied.code}). Grant this terminal permission to access Chrome app data (macOS: Full Disk Access).`);
   throw new Error('Chrome has remote debugging off. Turn it on at chrome://inspect/#remote-debugging');
 }
