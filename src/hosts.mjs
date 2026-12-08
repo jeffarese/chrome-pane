@@ -133,6 +133,8 @@ const herdr = {
     // Where it is goes along too: the pane could only learn it from hc, if its PATH has one.
     const out = hc(['run', '--bg', '--json', '--no-parent', '--no-notify', '--cwd', os.homedir(),
       '--label', `herdr.space=${here.space}`, '--label', `herdr.tab=${here.tab}`, '--label', 'chrome-pane=1',
+      // Whose pane it is: a sessions list can show it with the terminal that opened it.
+      ...(here.terminal ? ['--label', `chrome-pane.owner=${here.terminal}`] : []),
       '--', ...viewer(viewArgs, env, [`CHROME_PANE_SPACE=${here.space}`, `CHROME_PANE_TAB=${here.tab}`])], env);
     let terminal = out.trim();
     try { terminal = JSON.parse(out).address ?? terminal; } catch {}

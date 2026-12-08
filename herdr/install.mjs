@@ -10,6 +10,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { stateDir } from '../src/paths.mjs';
+import { logoOnly } from './logo.mjs';
 
 const args = process.argv.slice(2);
 const at = args.indexOf('--home');
@@ -33,7 +34,7 @@ doc.programs ??= {};
 const icons = path.join(home, 'icons');
 if (remove) {
   delete doc.programs.chrome;
-  for (const f of ['chrome.svg', 'chrome.png']) fs.rmSync(path.join(icons, f), { force: true });
+  for (const f of ['chrome.svg', 'chrome.png', 'chrome-logo.png']) fs.rmSync(path.join(icons, f), { force: true });
 } else {
   fs.mkdirSync(icons, { recursive: true });
   // Chrome's own icon, from the Chrome installed here: this repository has none of Google's
@@ -43,7 +44,13 @@ if (remove) {
   const out = path.join(icons, 'chrome.png');
   let icon = 'icons/chrome.svg';
   if (process.platform === 'darwin' && fs.existsSync(icns)
-    && spawnSync('/usr/bin/sips', ['-s', 'format', 'png', '-Z', '128', icns, '--out', out]).status === 0) icon = 'icons/chrome.png';
+    && spawnSync('/usr/bin/sips', ['-s', 'format', 'png', '-Z', '256', icns, '--out', out]).status === 0) {
+    // The round logo alone, without the white tile macOS draws it on.
+    // A name of its own: the app keeps a picture it has shown by its path.
+    const logo = logoOnly(fs.readFileSync(out));
+    if (logo) fs.writeFileSync(path.join(icons, 'chrome-logo.png'), logo);
+    icon = logo ? 'icons/chrome-logo.png' : 'icons/chrome.png';
+  }
   else if (pngs.some((f) => { try { fs.copyFileSync(f, out); return true; } catch { return false; } })) icon = 'icons/chrome.png';
   else fs.copyFileSync(fileURLToPath(new URL('./chrome.svg', import.meta.url)), path.join(icons, 'chrome.svg'));
   doc.programs.chrome = { name: 'Chrome', icon, tint: false, match: ['chrome-pane'] };

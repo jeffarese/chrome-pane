@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- On a Mac, Herdr shows Chrome's round logo alone, without the white tile of Chrome.app's
+  icon: `chrome-pane herdr` cuts it out into `icons/chrome-logo.png`.
+
+- In Herdr, a pane says which terminal opened it, in a `chrome-pane.owner` label: a sessions
+  list can show the pane with the session that asked for it.
+
 - Heavy pages (Google Cloud Console and the like) no longer drop the connection: the bridge
   speaks plain, uncompressed WebSocket to Chrome, so a reply past 4 MB no longer ends it with
   1006. On macOS, the bridge brings Chrome to the front when its “Allow remote debugging?” prompt
