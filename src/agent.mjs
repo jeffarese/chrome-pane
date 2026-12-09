@@ -20,7 +20,7 @@ import { connect } from './cdp.mjs';
 import { hostOf } from './hosts.mjs';
 import { keyCalls } from './keys.mjs';
 import { listPanes, ours, readBefore, readDoc, writeAsk, writeBefore, writeDoc, writeNote } from './panes.mjs';
-import { logPath, socketPath, stateDir } from './paths.mjs';
+import { chromeProfile, logPath, socketPath, stateDir } from './paths.mjs';
 import { clean, oneLine, pngSize } from './util.mjs';
 
 export const VERBS = new Set(['open', 'snapshot', 'find', 'read', 'click', 'hover', 'fill', 'type', 'press', 'select', 'check', 'uncheck',
@@ -51,7 +51,7 @@ const ASK_ALLOW = 'Chrome is asking the person to allow the connection (its “A
 // ---------------------------------------------------------------- arguments
 
 const FLAGS = new Set(['all', 'text', 'urls', 'table', 'idle', 'png', 'json', 'resend', 'hidden']);
-const VALUES = new Set(['in', 'role', 'from', 'timeout', 'gone', 'url', 'scale', 'out', 'socket', 'user-data-dir']);
+const VALUES = new Set(['in', 'role', 'from', 'timeout', 'gone', 'url', 'scale', 'out', 'socket', 'user-data-dir', 'profile']);
 
 function parse(argv) {
   const o = { _: [] };
@@ -1068,6 +1068,7 @@ function startHolder(url, o) {
   const args = [fileURLToPath(new URL('./chrome-pane.mjs', import.meta.url)), 'hold', url];
   if (o.socket) args.push('--socket', o.socket);
   if (o.userDataDir) args.push('--user-data-dir', o.userDataDir);
+  if (o.profile) args.push('--profile', o.profile);
   const child = spawn(process.execPath, args, { detached: true, stdio: ['ignore', log, log], env: process.env });
   child.unref();
   fs.closeSync(log);
@@ -1081,9 +1082,12 @@ function startHolder(url, o) {
 async function openPaneAt(url, o = {}) {
   // A pane that is there but shows no tab (its list of tabs, or it waits for Chrome's prompt)
   // is asked to open the address: never a second pane beside it.
-  const { host, panes: [idle] } = paneList({ all: true });
+  // A tab of another profile is always a hidden one: no pane is asked to open it.
+  if (o.profile) { try { chromeProfile(o.profile, o); } catch (e) { throw new Fail(e.message, 2); } }
+  const { host, panes: [found] } = paneList({ all: true });
+  const idle = o.profile ? null : found;
   if (idle?.state === 'waiting') throw new Fail(ASK_ALLOW, 2);
-  const hidden = !idle && (o.hidden || /^(1|true|yes)$/i.test(process.env.CHROME_PANE_HIDDEN ?? '') || !host);
+  const hidden = !idle && (o.profile || o.hidden || /^(1|true|yes)$/i.test(process.env.CHROME_PANE_HIDDEN ?? '') || !host);
   let match, opened = false;
   if (idle) {
     writeAsk(`pane-${idle.pid}`, { open: url });
@@ -1105,6 +1109,7 @@ async function openPaneAt(url, o = {}) {
     if (pane?.targetId) return pane.targetId;
     // A hidden tab has no pane to show Chrome's prompt in: say so now. It opens once allowed.
     if (pane?.hidden && pane.state === 'waiting') throw new Fail(ASK_ALLOW, 2);
+    if (pane?.hidden && pane.lost) throw new Fail(`The hidden tab did not open: ${pane.lost}`, 2);
   }
   if (idle) writeAsk(`pane-${idle.pid}`, null);
   throw new Fail(`The ${hidden ? 'hidden tab' : 'pane'} ${opened ? 'opened' : 'is there'} but shows no page yet: Chrome may be asking the person to allow the connection. Try again once they have (it will not open a second one).`, 2);
@@ -1162,6 +1167,9 @@ export async function runAgent(verb, argv, io = {}) {
     const o = parse(argv);
     if (verb === 'open') o.address = webAddress(o._[0]);
     const pane = paneHere();
+    // A tab of another profile is a new hidden tab: the tab already here is of some profile of its own.
+    if (o.profile && verb !== 'open') throw new Fail('--profile goes with open only');
+    if (o.profile && pane) throw new Fail(`A ${pane.hidden ? 'hidden tab' : 'pane'} is open here already: chrome-pane close, then open --profile`, 2);
     let targetId = pane?.targetId ?? null;
     let fresh = false;
     const note = (text) => writeNote(targetId, text);

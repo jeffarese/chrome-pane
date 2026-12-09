@@ -13,8 +13,10 @@
 // It goes when it is told to (`chrome-pane close`, which closes the tabs it opened), when a pane
 // shows its tab (`chrome-pane show`: the person has it now), when the bridge goes, and after a
 // while with no agent at work in it.
+import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import { connect } from './cdp.mjs';
+import { chromeProfile } from './paths.mjs';
 import { hostOf } from './hosts.mjs';
 import { listPanes, notesDir, readAsk, readNote, registerPane, unregisterPane, writeAsk } from './panes.mjs';
 import { normalizeUrl } from './util.mjs';
@@ -68,13 +70,42 @@ export class Holder {
     this.announce();
     await this.cdp.send('Target.setDiscoverTargets', { discover: true });
     const url = normalizeUrl(this.opts.url ?? '') ?? 'about:blank';
-    await this.open(url);
+    try { await this.open(url); } catch (e) {
+      // Said to the agent that waits for the tab, then gone: there is nothing to hold.
+      this.lost = e.message;
+      this.announce();
+      await sleep(3000);
+      this.quit();
+    }
   }
 
   async open(url) {
-    const { targetId } = await this.cdp.send('Target.createTarget', { url, background: true });
+    const targetId = this.opts.profile
+      ? await this.openInProfile(url, this.opts.profile)
+      : (await this.cdp.send('Target.createTarget', { url, background: true })).targetId;
     this.owned.add(targetId);
     await this.attach(targetId);
+  }
+
+  /**
+   * A tab of another profile: DevTools opens tabs only in the first one, so the browser's own
+   * program opens it (a window of that profile, in front), and the holder takes the new tab.
+   */
+  async openInProfile(url, profile) {
+    const pages = async () => (await this.cdp.send('Target.getTargets')).targetInfos.filter(isPage);
+    const before = new Set((await pages()).map((t) => t.targetId));
+    const p = chromeProfile(profile, this.opts);
+    spawn(p.program, [`--profile-directory=${p.folder}`, url], { detached: true, stdio: 'ignore' }).unref();
+    let host = null;
+    try { host = new URL(url).host; } catch {}
+    for (let i = 0; i < 70; i++) {
+      await sleep(150);
+      const fresh = (await pages()).filter((t) => !before.has(t.targetId));
+      // Its address, or one of the same site it went on to: never some other tab the person opened.
+      const t = fresh.find((t) => t.url === url || (host && (() => { try { return new URL(t.url).host === host; } catch { return false; } })()));
+      if (t) return t.targetId;
+    }
+    throw new Error(`no tab of ${url} opened in the profile ${p.name}`);
   }
 
   async attach(targetId, backTo = null) {

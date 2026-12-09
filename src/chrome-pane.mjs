@@ -53,6 +53,10 @@ CHROME_PANE_HIDDEN=1), or with no multiplexer to open a pane in, it works in a h
 instead: a tab of Chrome opened behind the others, shown in no pane, closed by \`close\` or
 after 30 minutes unused (CHROME_PANE_HIDDEN_IDLE, in seconds).
 
+\`open --profile <name> <url>\` opens the tab in another profile of Chrome, by the name it shows
+("Work") or its folder ("Profile 2"): Chrome opens a window of that profile, and the agent works
+in its tab as in a hidden one (\`close\` closes it). Not while a pane or hidden tab is open here.
+
 In a terminal, the tab is shown there. Called by a program with no terminal (an agent) inside
 Herdr, Rex or Tern, or with --pane, it opens as a new pane beside the one it was called from.
 
@@ -81,7 +85,7 @@ Chrome must allow it once: chrome://inspect/#remote-debugging, then accept its p
 function parse(argv) {
   const o = { _: [] };
   const flags = new Set(['mirror', 'json', 'pane', 'help', 'no-front', 'whole', 'bar']);
-  const values = { quality: String, tab: String, scale: Number, fps: Number, rate: Number, 'user-data-dir': String, idle: Number, socket: String };
+  const values = { quality: String, tab: String, scale: Number, fps: Number, rate: Number, 'user-data-dir': String, idle: Number, socket: String, profile: String };
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
     if (a === '-h') { o.help = true; continue; }
@@ -169,7 +173,7 @@ async function main() {
 
   if (cmd === 'bridge') return runBridge(o);
   // An agent's hidden tab: started by `chrome-pane open` when there is no pane to open.
-  if (cmd === 'hold') return new Holder({ url: o._[0], userDataDir: o.userDataDir, socket: o.socket }).run();
+  if (cmd === 'hold') return new Holder({ url: o._[0], userDataDir: o.userDataDir, socket: o.socket, profile: o.profile }).run();
 
   if (cmd === 'status' || cmd === 'stop') {
     // The pid in the file is a bridge's only if that process is one: a file outlives its bridge
