@@ -1,0 +1,190 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <title>chrome-pane</title>
+  <style>
+    :root {
+      color-scheme: light dark;
+      --bg: #ffffff;
+      --card: #f4f5f7;
+      --border: #e2e5ea;
+      --fg: #111827;
+      --dim: #6b7280;
+      --ok: #16a34a;
+      --warn: #d97706;
+      --accent: #2563eb;
+      --danger: #dc2626;
+    }
+    @media (prefers-color-scheme: dark) {
+      :root {
+        --bg: #16181d;
+        --card: #20232a;
+        --border: #2e323c;
+        --fg: #f3f4f6;
+        --dim: #9ca3af;
+        --ok: #22c55e;
+        --warn: #f59e0b;
+        --accent: #3b82f6;
+        --danger: #ef4444;
+      }
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      width: 292px;
+      padding: 14px;
+      font: 13px/1.4 -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      background: var(--bg);
+      color: var(--fg);
+    }
+    .head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      margin-bottom: 12px;
+    }
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      font-weight: 600;
+      font-size: 14px;
+    }
+    .brand img { width: 22px; height: 22px; border-radius: 5px; }
+    .pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      padding: 2px 8px;
+      border-radius: 999px;
+      font-size: 11px;
+      font-weight: 600;
+      background: var(--card);
+      border: 1px solid var(--border);
+    }
+    .dot { width: 7px; height: 7px; border-radius: 50%; background: var(--dim); }
+    .pill.ok .dot { background: var(--ok); }
+    .pill.warn .dot { background: var(--warn); }
+    .section {
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 10px;
+      margin-bottom: 10px;
+    }
+    label {
+      display: block;
+      font-size: 11px;
+      font-weight: 600;
+      color: var(--dim);
+      margin-bottom: 5px;
+      text-transform: uppercase;
+      letter-spacing: 0.03em;
+    }
+    .row { display: flex; gap: 6px; }
+    input[type="text"] {
+      flex: 1;
+      min-width: 0;
+      padding: 5px 8px;
+      border-radius: 6px;
+      border: 1px solid var(--border);
+      background: var(--bg);
+      color: var(--fg);
+      font: inherit;
+    }
+    button {
+      padding: 5px 10px;
+      border-radius: 6px;
+      border: 1px solid var(--border);
+      background: var(--bg);
+      color: var(--fg);
+      font: inherit;
+      font-size: 12px;
+      font-weight: 500;
+      cursor: pointer;
+    }
+    button:hover { border-color: var(--dim); }
+    button.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
+    button.danger { color: var(--danger); }
+    .hint {
+      margin-top: 6px;
+      font-size: 11px;
+      color: var(--dim);
+    }
+    .hint code {
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-size: 10.5px;
+    }
+    .tabs {
+      list-style: none;
+      margin: 0;
+      padding: 0;
+      max-height: 110px;
+      overflow-y: auto;
+    }
+    .tabs li {
+      padding: 4px 0;
+      border-top: 1px solid var(--border);
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      font-size: 12px;
+    }
+    .tabs li:first-child { border-top: 0; padding-top: 0; }
+    .empty { font-size: 12px; color: var(--dim); }
+    .footer {
+      display: flex;
+      gap: 6px;
+      justify-content: space-between;
+    }
+    .footer button { flex: 1; }
+    .err {
+      margin-bottom: 10px;
+      padding: 8px;
+      border-radius: 6px;
+      border: 1px solid var(--warn);
+      font-size: 11.5px;
+      color: var(--fg);
+    }
+    .hidden { display: none; }
+  </style>
+</head>
+<body>
+  <div class="head">
+    <div class="brand">
+      <img src="icons/icon32.png" alt="" />
+      <span>chrome-pane</span>
+    </div>
+    <span id="pill" class="pill"><span class="dot"></span><span id="status">Checking…</span></span>
+  </div>
+
+  <div id="errBox" class="err hidden"></div>
+
+  <div class="section">
+    <label for="profile">Profile name</label>
+    <div class="row">
+      <input id="profile" type="text" maxlength="40" placeholder="e.g. Work, Personal" />
+      <button id="saveProfile" class="primary">Save</button>
+    </div>
+    <div id="profileHint" class="hint"></div>
+  </div>
+
+  <div class="section">
+    <div class="row" style="align-items:center; justify-content:space-between; margin-bottom:6px;">
+      <label style="margin:0;">Attached tabs</label>
+      <button id="detachAll" class="danger hidden" style="padding:2px 7px; font-size:11px;">Detach all</button>
+    </div>
+    <ul id="tabList" class="tabs"></ul>
+    <div id="noTabs" class="empty">No tabs currently attached.</div>
+  </div>
+
+  <div class="footer">
+    <button id="togglePause">Pause</button>
+    <button id="reconnect" class="hidden">Reconnect</button>
+  </div>
+
+  <script src="popup.js"></script>
+</body>
+</html>

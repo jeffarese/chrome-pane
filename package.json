@@ -9,13 +9,28 @@
     "type": "git",
     "url": "git+https://github.com/jeffarese/chrome-pane.git"
   },
-  "keywords": ["chrome", "terminal", "kitty-graphics", "devtools-protocol", "herdr", "rex", "tern", "ai-agents", "browser-automation"],
-  "bin": { "chrome-pane": "bin/chrome-pane" },
-  "engines": { "node": ">=22" },
+  "keywords": [
+    "chrome",
+    "terminal",
+    "kitty-graphics",
+    "devtools-protocol",
+    "herdr",
+    "rex",
+    "tern",
+    "ai-agents",
+    "browser-automation"
+  ],
+  "bin": {
+    "chrome-pane": "bin/chrome-pane"
+  },
+  "engines": {
+    "node": ">=22"
+  },
   "scripts": {
     "test": "node --test test/*.test.mjs",
     "e2e": "sh test/e2e/run.sh",
     "bench": "node bench/run.mjs",
-    "bench:micro": "node bench/micro.mjs"
+    "bench:micro": "node bench/micro.mjs",
+    "ext:zip": "node scripts/build-ext.mjs"
   }
 }

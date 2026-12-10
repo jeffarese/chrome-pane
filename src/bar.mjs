@@ -17,6 +17,7 @@ export const TIPS = {
   reload: 'Reload  ·  Ctrl+R',
   stop: 'Stop loading',
   tabs: 'Chrome’s tabs  ·  Ctrl+T',
+  popout: 'Open in Chrome  ·  Ctrl+O',
 };
 
 /** `s` cut to at most `cols` cells; a cut ends in "…". */

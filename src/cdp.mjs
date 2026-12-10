@@ -5,16 +5,24 @@ import fs from 'node:fs';
 import net from 'node:net';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { logPath, socketPath } from './paths.mjs';
+import { errPath, logPath, socketPath } from './paths.mjs';
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 function open(sock) {
   return new Promise((resolve) => {
     const c = net.connect(sock);
-    c.once('connect', () => resolve(c));
-    c.once('error', () => resolve(null));
+    c.once('connect', () => resolve({ socket: c, denied: false, error: null }));
+    c.once('error', (error) => resolve({ socket: null, denied: error?.code === 'EPERM' || error?.code === 'EACCES', error }));
   });
+}
+
+function readRecentError(since) {
+  try {
+    const data = JSON.parse(fs.readFileSync(errPath(), 'utf8'));
+    if (data && typeof data.message === 'string' && data.at >= since - 50) return data.message;
+  } catch {}
+  return null;
 }
 
 function startBridge(opts) {
@@ -24,19 +32,43 @@ function startBridge(opts) {
   const args = [main, 'bridge'];
   if (opts.userDataDir) args.push('--user-data-dir', opts.userDataDir);
   if (opts.socket) args.push('--socket', opts.socket);
-  spawn(process.execPath, args, { detached: true, stdio: ['ignore', log, log], env: process.env }).unref();
+  if (opts.transport) args.push('--transport', opts.transport);
+  const child = spawn(process.execPath, args, { detached: true, stdio: ['ignore', log, log], env: process.env });
+  let exited = false;
+  child.once('exit', () => { exited = true; });
+  child.unref();
   fs.closeSync(log);
+  return () => exited;
 }
 
 export async function connect(opts = {}) {
   const sock = opts.socket || socketPath();
-  let c = await open(sock);
-  if (!c && opts.autostart !== false) {
-    startBridge(opts);
-    for (let i = 0; i < 50 && !c; i++) { await sleep(100); c = await open(sock); }
+  let res = await open(sock);
+  if (res.denied) {
+    throw new Error(`Cannot connect to ${sock} (${res.error.code}). If running inside a sandbox, run with escalated permissions.`);
   }
-  if (!c) throw new Error(`the bridge did not start; see ${logPath()}`);
-  return new Cdp(c);
+  if (!res.socket && opts.autostart !== false) {
+    const since = Date.now();
+    const hasExited = startBridge(opts);
+    for (let i = 0; i < 50 && !res.socket; i++) {
+      await sleep(100);
+      res = await open(sock);
+      if (res.denied) {
+        throw new Error(`Cannot connect to ${sock} (${res.error.code}). If running inside a sandbox, run with escalated permissions.`);
+      }
+      if (!res.socket && hasExited()) {
+        const recent = readRecentError(since);
+        if (recent) throw new Error(recent);
+        break;
+      }
+    }
+    if (!res.socket) {
+      const recent = readRecentError(since);
+      if (recent) throw new Error(recent);
+    }
+  }
+  if (!res.socket) throw new Error(`the bridge did not start; see ${logPath()}`);
+  return new Cdp(res.socket);
 }
 
 /** Events: `event` (method, params, sessionId), `bridge` (state, detail), `close`. */
@@ -48,6 +80,7 @@ export class Cdp extends EventEmitter {
     this.pending = new Map();
     this.state = 'connecting';   // until the bridge says: waiting (for Chrome's approval), ready or closed
     this.reason = null;
+    this.transport = null;
     socket.setEncoding('utf8');
     let buf = '';
     socket.on('data', (d) => {
@@ -76,6 +109,7 @@ export class Cdp extends EventEmitter {
       this.state = m.bridge;
       if (m.bridge === 'closed') this.reason = m.reason;
       this.product = m.product ?? this.product;
+      this.transport = m.transport ?? this.transport;
       this.emit('bridge', m.bridge, m);
     } else if (m.id !== undefined) {
       const p = this.pending.get(m.id);

@@ -1,15 +1,16 @@
 // The bridge: one connection to Chrome, shared by every viewer on this machine.
 //
-// Chrome asks the person to allow each new debugging connection, so the bridge holds one and
-// viewers talk to it over a unix socket: DevTools messages as JSON, one per line, in both
-// directions. A line with a `bridge` key is the bridge's own news: waiting (for that
-// approval), ready, or closed with a reason.
+// Connects either through the local Chrome extension (Native Messaging via `ExtHub`, supporting
+// one or more Chrome profiles with no "Allow remote debugging?" prompts and no Full Disk Access)
+// or directly to Chrome's DevTools WebSocket (`DevToolsActivePort`). Viewers talk to the bridge
+// over a unix socket: DevTools messages as JSON, one per line, in both directions.
 import { execFile } from 'node:child_process';
 import fs from 'node:fs';
 import net from 'node:net';
 import path from 'node:path';
+import { ExtHub, listExtHosts } from './ext-hub.mjs';
 import { ours } from './panes.mjs';
-import { chromeWsUrl, pidPath, socketPath } from './paths.mjs';
+import { chromeWsUrl, errPath, pidPath, socketPath } from './paths.mjs';
 import { WsClient } from './ws.mjs';
 
 /** What a bridge's command line has, to tell its pid from a number some other program got later. */
@@ -32,12 +33,22 @@ function claim() {
   return false;
 }
 
-export function canConnect(sock) {
+/**
+ * Probes a local unix socket:
+ *   'open'   — a server accepted the connection
+ *   'denied' — the socket exists, but the caller lacks permission (EPERM/EACCES, e.g. sandbox)
+ *   'closed' — no server is listening
+ */
+export function probeSocket(sock) {
   return new Promise((resolve) => {
     const c = net.connect(sock);
-    c.once('connect', () => { c.destroy(); resolve(true); });
-    c.once('error', () => resolve(false));
+    c.once('connect', () => { c.destroy(); resolve('open'); });
+    c.once('error', (err) => resolve(err?.code === 'EPERM' || err?.code === 'EACCES' ? 'denied' : 'closed'));
   });
+}
+
+export async function canConnect(sock) {
+  return (await probeSocket(sock)) === 'open';
 }
 
 /**
@@ -59,21 +70,83 @@ export function raiseChrome(wsUrl, stillWaiting = () => true, { exec = execFile,
   });
 }
 
+/** Brings the running Chromium app to the foreground on macOS (used for pop-out / focusTab). */
+export function activateChromeApp({ exec = execFile, platform = process.platform } = {}) {
+  if (platform !== 'darwin') return;
+  const bundles = ['com.google.Chrome', 'com.google.Chrome.beta', 'com.google.Chrome.canary', 'org.chromium.Chromium', 'com.brave.Browser', 'com.microsoft.edgemac'];
+  const script = `ObjC.import("AppKit"); for (const id of ${JSON.stringify(bundles)}) { const list = $.NSRunningApplication.runningApplicationsWithBundleIdentifier(id); if (list.count > 0) { list.objectAtIndex(0).activateWithOptions(3); break; } }`;
+  exec('/usr/bin/osascript', ['-l', 'JavaScript', '-e', script], { timeout: 2000 }, () => {});
+}
+
+/** Chooses Chrome transport (extension host(s) if live, else DevToolsActivePort) before touching bridge files. */
+export async function resolveTransport(opts = {}) {
+  const forced = opts.transport || process.env.CHROME_PANE_TRANSPORT || null;
+  const explicitCdp = Boolean(opts.ws || process.env.CHROME_PANE_WS || opts.userDataDir || process.env.CHROME_PANE_USER_DATA_DIR);
+  if (forced && forced !== 'ext' && forced !== 'cdp') {
+    throw new Error(`unknown transport ${JSON.stringify(forced)} (expected ext or cdp)`);
+  }
+  if (forced !== 'cdp' && !explicitCdp) {
+    const { hosts, denied } = await listExtHosts({ extSocket: opts.extSocket, extDir: opts.extDir });
+    if (hosts.length > 0) return { kind: 'extension', hosts, extSock: hosts[0].sock };
+    if (forced === 'ext') {
+      throw new Error(denied
+        ? 'Cannot connect to extension socket (EPERM). Run with escalated permissions.'
+        : 'Chrome extension is not connected. Run: chrome-pane extension install');
+    }
+  }
+  return { kind: 'cdp', url: chromeWsUrl(opts) };
+}
+
+function recordError(message) {
+  try {
+    fs.mkdirSync(path.dirname(errPath()), { recursive: true, mode: 0o700 });
+    fs.writeFileSync(errPath(), JSON.stringify({ at: Date.now(), message }), { mode: 0o600 });
+  } catch {}
+}
+
 export async function runBridge(opts = {}) {
   const sock = opts.socket || socketPath();
   if (Buffer.byteLength(sock) > 100) throw new Error(`the socket path is too long for a unix socket: ${sock} (set CHROME_PANE_STATE to a shorter folder)`);
   fs.mkdirSync(path.dirname(sock), { recursive: true, mode: 0o700 });
-  if ((await canConnect(sock)) || !claim()) { console.error('chrome-pane: the bridge is already running'); return; }
-  try { fs.unlinkSync(sock); } catch {}
+
+  const sockState = await probeSocket(sock);
+  if (sockState === 'open') { console.error('chrome-pane: the bridge is already running'); return; }
+  if (sockState === 'denied') {
+    const msg = `Cannot connect to ${sock} (EPERM). If running inside a sandbox, run with escalated permissions.`;
+    recordError(msg);
+    console.error(new Date().toISOString(), msg);
+    process.exitCode = 1;
+    return;
+  }
 
   const log = (...a) => console.error(new Date().toISOString(), ...a);
+
+  // Resolve Chrome transport BEFORE claiming pid/socket: a restricted caller (e.g. without
+  // Full Disk Access for DevToolsActivePort) must never unlink a running bridge's socket.
+  let target;
+  try { target = await resolveTransport(opts); }
+  catch (e) {
+    recordError(e.message);
+    log(e.message);
+    process.exitCode = 1;
+    return;
+  }
+
+  if ((await probeSocket(sock)) !== 'closed' || !claim()) {
+    console.error('chrome-pane: the bridge is already running');
+    return;
+  }
+  try { fs.unlinkSync(sock); } catch {}
+  try { fs.unlinkSync(errPath()); } catch {}
+
   const idleMs = (opts.idle ?? 0) * 1000;
   const clients = new Set();
   const pending = new Map();   // our id -> { client, id, method }
   const sessions = new Map();  // DevTools session -> the client that attached it
   const waiting = [];          // requests that came before Chrome let us in
   let nextId = 0, state = 'waiting', reason = null, product = null, ws = null, idleTimer = null, nudgeTimer = null, stopping = false;
-  let url = null, raised = false, lastRaised = 0;
+  const url = target.kind === 'cdp' ? target.url : null;
+  let raised = false, lastRaised = 0;
 
   function nudge() {
     if (state !== 'waiting' || stopping || !url) return;
@@ -82,8 +155,10 @@ export async function runBridge(opts = {}) {
     raiseChrome(url, () => state === 'waiting' && !stopping);
   }
 
-  const tell = (c, o) => { if (!c.destroyed) c.write(JSON.stringify(o) + '\n'); };
-  const news = () => (state === 'ready' ? { bridge: 'ready', product } : state === 'closed' ? { bridge: 'closed', reason } : { bridge: 'waiting' });
+  const tell = (c, o) => { if (c && !c.destroyed) c.write(JSON.stringify(o) + '\n'); };
+  const news = () => (state === 'ready'
+    ? { bridge: 'ready', product, transport: target.kind }
+    : state === 'closed' ? { bridge: 'closed', reason } : { bridge: 'waiting', transport: target.kind });
 
   function toChrome(client, msg) {
     const id = ++nextId;
@@ -91,6 +166,28 @@ export async function runBridge(opts = {}) {
     const o = { id, method: msg.method, params: msg.params ?? {} };
     if (msg.sessionId) o.sessionId = msg.sessionId;
     ws.send(JSON.stringify(o));
+  }
+
+  function handleInternal(client, msg) {
+    if (msg.method === 'ChromePane.status') {
+      const profiles = target.kind === 'extension' && ws?.profiles ? ws.profiles() : [];
+      const resolvedProduct = product || profiles.find((p) => p.product)?.product || null;
+      tell(client, { id: msg.id, result: { pid: process.pid, transport: target.kind, product: resolvedProduct, state, clients: clients.size, sessions: sessions.size, profiles } });
+      return true;
+    }
+    if (msg.method === 'ChromePane.focusTab') {
+      if (target.kind === 'extension') {
+        activateChromeApp();
+        toChrome(client, msg);
+      } else {
+        const sid = msg.sessionId || msg.params?.sessionId;
+        if (sid && state === 'ready') toChrome(null, { method: 'Page.bringToFront', params: {}, sessionId: sid });
+        raiseChrome(url, () => !stopping);
+        tell(client, { id: msg.id, result: { ok: true } });
+      }
+      return true;
+    }
+    return false;
   }
 
   function stop(why, code = 0) {
@@ -130,8 +227,10 @@ export async function runBridge(opts = {}) {
         let msg;
         try { msg = JSON.parse(line); } catch { continue; }
         if (typeof msg.method !== 'string') continue;
-        if (state === 'ready') toChrome(c, msg);
-        else if (state === 'waiting') waiting.push([c, msg]);
+        if (msg.method === 'ChromePane.status') { handleInternal(c, msg); continue; }
+        if (state === 'ready') {
+          if (!handleInternal(c, msg)) toChrome(c, msg);
+        } else if (state === 'waiting') waiting.push([c, msg]);
       }
     });
     const gone = () => {
@@ -149,20 +248,25 @@ export async function runBridge(opts = {}) {
   process.on('SIGTERM', () => stop('stopped'));
   process.on('SIGINT', () => stop('stopped'));
 
-  try { url = chromeWsUrl(opts); } catch (e) { state = 'closed'; reason = e.message; log(reason); setTimeout(() => stop(reason, 1), 3000); return; }
-  log('connecting to', url.replace(/\/devtools\/.*/, '/…'));
-  ws = new WsClient(url);
-  // A headless or already-allowed Chrome connects immediately; only raise Chrome if the handshake
-  // stays open waiting on the person's approval.
-  nudgeTimer = setTimeout(nudge, 400);
-  nudgeTimer.unref?.();
+  if (target.kind === 'extension') {
+    log('connecting via extension:', target.hosts.map((h) => h.profileName || h.sock).join(', '));
+    ws = new ExtHub(target.hosts, opts);
+  } else {
+    log('connecting to', url.replace(/\/devtools\/.*/, '/…'));
+    ws = new WsClient(url);
+    // A headless or already-allowed Chrome connects immediately; only raise Chrome if the handshake
+    // stays open waiting on the person's approval.
+    nudgeTimer = setTimeout(nudge, 400);
+    nudgeTimer.unref?.();
+  }
+
   ws.on('open', () => {
     clearTimeout(nudgeTimer);
     state = 'ready';
-    log('connected');
+    log(`connected (${target.kind})`);
     toChrome(null, { method: 'Browser.getVersion' });
     for (const c of clients) tell(c, news());
-    for (const [c, msg] of waiting.splice(0)) if (clients.has(c)) toChrome(c, msg);
+    for (const [c, msg] of waiting.splice(0)) if (clients.has(c) && !handleInternal(c, msg)) toChrome(c, msg);
     armIdle();
   });
   ws.on('message', (data) => {
@@ -200,7 +304,12 @@ export async function runBridge(opts = {}) {
   });
   ws.on('close', (ev) => {
     log(`ws close code=${ev.code} clean=${ev.wasClean}${ev.reason ? ` reason=${JSON.stringify(ev.reason)}` : ''}`);
-    stop(state === 'ready' ? 'Chrome closed the connection' : 'Chrome did not allow the connection. Is it running, with remote debugging on (chrome://inspect/#remote-debugging), and did you accept its prompt?', state === 'ready' ? 0 : 1);
+    const why = target.kind === 'extension'
+      ? 'Chrome extension disconnected.'
+      : state === 'ready'
+        ? 'Chrome closed the connection'
+        : 'Chrome did not allow the connection. Is it running, with remote debugging on (chrome://inspect/#remote-debugging), and did you accept its prompt?';
+    stop(why, state === 'ready' ? 0 : 1);
   });
   ws.on('error', (err) => {
     log('ws error:', err?.message || String(err));

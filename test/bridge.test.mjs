@@ -4,7 +4,10 @@ import test from 'node:test';
 import crypto from 'node:crypto';
 import http from 'node:http';
 import { WsClient } from '../src/ws.mjs';
-import { raiseChrome } from '../src/bridge.mjs';
+import fs from 'node:fs';
+import net from 'node:net';
+import path from 'node:path';
+import { probeSocket, raiseChrome, resolveTransport, runBridge } from '../src/bridge.mjs';
 import { Viewer } from '../src/viewer.mjs';
 
 test('raiseChrome finds the browser listening on the local port and activates it on macOS', () => {
@@ -203,4 +206,110 @@ test('Viewer.frames serializes stop/start so overlapping resizes never hit Scree
     'Page.stopScreencast', 'Page.startScreencast',
     'Page.stopScreencast', 'Page.startScreencast',
   ]);
+});
+
+test('resolveTransport prefers live ext.sock unless forced to cdp or userDataDir', async () => {
+  const tmp = fs.mkdtempSync(path.join('/tmp', 'cpbr-'));
+  const extSock = path.join(tmp, 'ext.sock');
+  const srv = net.createServer();
+  await new Promise((r) => srv.listen(extSock, r));
+  try {
+    assert.equal(await probeSocket(extSock), 'open');
+    assert.equal(await probeSocket(path.join(tmp, 'missing.sock')), 'closed');
+    const chosen = await resolveTransport({ extSocket: extSock });
+    assert.equal(chosen.kind, 'extension');
+    assert.equal(chosen.extSock, extSock);
+    assert.equal(chosen.hosts.length, 1);
+
+    const forcedCdp = await resolveTransport({ extSocket: extSock, transport: 'cdp', ws: 'ws://127.0.0.1:9222/devtools/browser/x' });
+    assert.equal(forcedCdp.kind, 'cdp');
+  } finally {
+    srv.close();
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('runBridge never clobbers an existing bridge pid/socket when transport resolution fails', async () => {
+  const tmp = fs.mkdtempSync(path.join('/tmp', 'cpclob-'));
+  const prevState = process.env.CHROME_PANE_STATE;
+  process.env.CHROME_PANE_STATE = tmp;
+  const sock = path.join(tmp, 'bridge.sock');
+  const pidFile = path.join(tmp, 'bridge.pid');
+  const errFile = path.join(tmp, 'bridge.err');
+  fs.writeFileSync(pidFile, '999999');
+  fs.writeFileSync(sock, 'sentinel');
+  try {
+    await runBridge({ socket: sock, userDataDir: path.join(tmp, 'no-such-profile') });
+    assert.equal(fs.readFileSync(pidFile, 'utf8'), '999999', 'pid file must stay untouched');
+    assert.equal(fs.readFileSync(sock, 'utf8'), 'sentinel', 'socket path must stay untouched');
+    const err = JSON.parse(fs.readFileSync(errFile, 'utf8'));
+    assert.match(err.message, /remote debugging/i);
+  } finally {
+    process.exitCode = 0;
+    if (prevState === undefined) delete process.env.CHROME_PANE_STATE;
+    else process.env.CHROME_PANE_STATE = prevState;
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('Viewer.createTab uses dedicated window by default, falls back cleanly, and honors sameWindow', async () => {
+  const calls = [];
+  const fakeOut = { columns: 120, rows: 40, isTTY: false, write: () => true };
+  const v = new Viewer({ out: fakeOut, inp: { isTTY: false } });
+  v.cdp = {
+    async send(method, params) {
+      calls.push({ method, params });
+      if (calls.length === 1) return { targetId: 't-win' };
+      if (calls.length === 2 && params.newWindow) throw new Error('newWindow unsupported');
+      return { targetId: 't-bg' };
+    },
+  };
+  assert.deepEqual(await v.createTab('https://example.com'), { targetId: 't-win' });
+  assert.equal(calls[0].params.newWindow, true);
+  assert.deepEqual(await v.createTab('https://example.com'), { targetId: 't-bg' });
+  assert.equal(calls[2].params.newWindow, undefined);
+
+  const v2 = new Viewer({ out: fakeOut, inp: { isTTY: false }, sameWindow: true });
+  const calls2 = [];
+  v2.cdp = { async send(m, p) { calls2.push(p); return { targetId: 't-same' }; } };
+  await v2.createTab('https://example.com');
+  assert.equal(calls2[0].newWindow, undefined);
+});
+
+test('Viewer.popout sends ChromePane.focusTab and Ctrl+O triggers popout', () => {
+  const sent = [];
+  const fakeOut = { columns: 120, rows: 40, isTTY: false, write: () => true };
+  const v = new Viewer({ out: fakeOut, inp: { isTTY: false } });
+  v.mode = 'page';
+  v.tab = { targetId: 'tab-42', sid: 's-42', title: 'Hi', url: 'https://example.com' };
+  v.cdp = {
+    state: 'ready',
+    send(method, params, sid) { sent.push({ method, params, sid }); return Promise.resolve({ ok: true }); },
+  };
+  v.onOne({ type: 'key', ctrl: true, alt: false, shift: false, meta: false, name: 'o' });
+  assert.equal(sent.length, 1);
+  assert.equal(sent[0].method, 'ChromePane.focusTab');
+  assert.equal(sent[0].params.targetId, 'tab-42');
+  assert.match(v.notice, /Opened in Chrome/);
+  clearTimeout(v.noticeTimer);
+});
+
+test('Viewer.onDisconnect schedules reconnect instead of quitting and restores tab by id or url', async () => {
+  const fakeOut = { columns: 120, rows: 40, isTTY: false, write: () => true };
+  const v = new Viewer({ out: fakeOut, inp: { isTTY: false } });
+  v.everConnected = true;
+  v.mode = 'page';
+  v.tab = { targetId: 'old-id', sid: 's1', title: 'Docs', url: 'https://docs.example.test/' };
+  v.onDisconnect('Chrome restarted');
+  assert.equal(v.reconnecting, true);
+  assert.equal(v.tab, null);
+  assert.equal(v.mode, 'message');
+  assert.match(v.message, /Reconnecting/);
+  clearTimeout(v.reconnectTimer);
+
+  let attachedId = null;
+  v.pages = async () => [{ targetId: 'new-id', type: 'page', title: 'Docs', url: 'https://docs.example.test/' }];
+  v.attach = async (id) => { attachedId = id; };
+  await v.restoreAfterReconnect();
+  assert.equal(attachedId, 'new-id');
 });

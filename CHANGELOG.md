@@ -2,6 +2,39 @@
 
 ## Unreleased
 
+- **No repeated “Allow remote debugging?” prompts & multi-profile Chrome Extension.**
+  `chrome-pane extension install` installs a local Native Messaging host and pairs with the MV3
+  extension in `extension/` (complete with icons, toolbar badge, and popup UI to name profiles,
+  inspect/detach attached tabs, and pause/resume). Each enabled Chrome profile binds its own
+  `ext/<pid>.sock` socket; `ExtHub` connects to all profiles simultaneously, discovers newly
+  opened profiles live, and routes `--profile <name>` directly without reading `Local State` or
+  spawning Chrome. Falls back to `DevToolsActivePort` when the extension is not active. Added
+  `PRIVACY.md`, `docs/CHROME_WEB_STORE.md`, and `npm run ext:zip` for Chrome Web Store publishing.
+
+- **EPERM / sandbox bridge protection.** The bridge now resolves its transport and probes
+  `bridge.sock` before touching `bridge.pid` or unlinking the socket, and `ours()` treats
+  `EPERM` as a live process, preventing sandboxed or non-FDA callers from clobbering a healthy
+  bridge and triggering extra debugging prompts.
+
+- **Dedicated Chrome window for panes.** New viewer tabs open in an unfocused dedicated Chrome
+  window (`newWindow: true`, opt out with `--same-window` or `CHROME_PANE_SAME_WINDOW=1`) so
+  switching tabs in your main Chrome window does not pause the pane.
+
+- **Attach agents to an existing Chrome tab.** `chrome-pane attach [query | --active]` (and
+  `open --tab <query>`) attaches to an already-open tab without creating a new one; `close`
+  detaches without closing the user's tab.
+
+- **Viewer auto-reconnect, pop-out, diagnostics, approval wait, and sessions.**
+  - Viewers now stay open and auto-reconnect with backoff when Chrome restarts instead of exiting
+    (`Enter` retries immediately).
+  - `Ctrl+O` (and `chrome-pane bar popout`) brings the pane's tab to the foreground in real
+    Chrome for native menus, file pickers, and autofill.
+  - `chrome-pane doctor [--json]` checks Node, bridge/transport, extension, Chrome CDP,
+    multiplexer, skills, and active panes.
+  - Agent `open`/`attach` wait for Chrome approval (`CHROME_PANE_APPROVAL_WAIT`, default 45 s)
+    instead of failing immediately.
+  - `--session <name>` (or `CHROME_PANE_SESSION`) isolates parallel agents onto separate tabs.
+
 - On a Mac, Herdr shows Chrome's round logo alone, without the white tile of Chrome.app's
   icon: `chrome-pane herdr` cuts it out into `icons/chrome-logo.png`.
 

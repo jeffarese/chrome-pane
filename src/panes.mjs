@@ -15,12 +15,15 @@ const dirOf = (name) => path.join(stateDir(), name);
 /**
  * Is the process with that pid one of chrome-pane's? A pid stays in a file after its process
  * died (a kill, a power cut), and the system then gives the number to some other program.
+ * EPERM (e.g. inside a sandbox) means the process is alive and inaccessible — never treat it
+ * as dead, or a restricted caller would clobber a running bridge's pid/socket.
  */
 export function ours(pid, word = 'chrome-pane') {
   if (!Number.isInteger(pid) || pid <= 0) return false;
-  try { process.kill(pid, 0); } catch { return false; }
+  try { process.kill(pid, 0); } catch (e) { return e?.code === 'EPERM'; }
   const r = spawnSync('ps', ['-ww', '-o', 'command=', '-p', String(pid)], { encoding: 'utf8' });
   if (r.error) return true; // no ps to ask: the pid is alive, which is all there is to know
+  if (r.status !== 0 && /not permitted|denied|EPERM/i.test(r.stderr || '')) return true;
   return r.status === 0 && r.stdout.includes(word);
 }
 
@@ -60,7 +63,7 @@ export function writeBar(text) {
 export const readBar = (pid) => readJson(barFile(pid));
 
 /** The running viewers that show a tab (`all`: those that show none yet, too), the one that changed tab last first. */
-export function listPanes({ all = false } = {}) {
+export function listPanes({ all = false, session = null } = {}) {
   let names = [];
   try { names = fs.readdirSync(dirOf('panes')); } catch {}
   const panes = [];
@@ -69,6 +72,7 @@ export function listPanes({ all = false } = {}) {
     const file = path.join(dirOf('panes'), name);
     const p = readJson(file);
     if (!p || !ours(p.pid)) { try { fs.unlinkSync(file); } catch {} continue; }
+    if (session && p.session !== session) continue;
     if (p.targetId || all) panes.push(p);
   }
   return panes.sort((a, b) => b.at - a.at);

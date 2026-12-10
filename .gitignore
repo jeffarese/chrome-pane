@@ -6,3 +6,4 @@ bench/results/
 # What the Herdr app writes beside a mod it checks
 herdr/*/jsconfig.json
 herdr/*/*.d.ts
+dist/

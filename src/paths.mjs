@@ -10,9 +10,15 @@ export function stateDir() {
 export const socketPath = () => process.env.CHROME_PANE_SOCKET || path.join(stateDir(), 'bridge.sock');
 export const logPath = () => path.join(stateDir(), 'bridge.log');
 export const pidPath = () => path.join(stateDir(), 'bridge.pid');
+export const errPath = () => path.join(stateDir(), 'bridge.err');
+export const extDir = () => path.join(stateDir(), 'ext');
+export const extSocketPath = () => process.env.CHROME_PANE_EXT_SOCKET || path.join(stateDir(), 'ext.sock');
+export const extPidPath = () => path.join(stateDir(), 'ext.pid');
+export const extLogPath = () => path.join(stateDir(), 'ext.log');
+export const nativeHostScriptPath = () => path.join(stateDir(), 'native-host.sh');
 
 // Where each Chromium browser keeps the file that names its debugging port.
-function userDataDirs() {
+export function userDataDirs() {
   const home = os.homedir();
   if (process.platform === 'darwin') {
     const base = path.join(home, 'Library', 'Application Support');
@@ -26,6 +32,30 @@ function userDataDirs() {
     path.join(home, 'snap/chromium/common/chromium'),
     path.join(home, '.var/app/com.google.Chrome/config/google-chrome'),
     path.join(home, '.var/app/org.chromium.Chromium/config/chromium'),
+  ];
+}
+
+/** Where each Chromium browser looks for Native Messaging host manifests. */
+export function nativeHostDirs(platform = process.platform, home = os.homedir(), xdg = process.env.XDG_CONFIG_HOME) {
+  if (platform === 'darwin') {
+    const base = path.join(home, 'Library', 'Application Support');
+    return [
+      { id: 'chrome', name: 'Google Chrome', dir: path.join(base, 'Google/Chrome/NativeMessagingHosts') },
+      { id: 'beta', name: 'Google Chrome Beta', dir: path.join(base, 'Google/Chrome Beta/NativeMessagingHosts') },
+      { id: 'canary', name: 'Google Chrome Canary', dir: path.join(base, 'Google/Chrome Canary/NativeMessagingHosts') },
+      { id: 'chromium', name: 'Chromium', dir: path.join(base, 'Chromium/NativeMessagingHosts') },
+      { id: 'brave', name: 'Brave Browser', dir: path.join(base, 'BraveSoftware/Brave-Browser/NativeMessagingHosts') },
+      { id: 'edge', name: 'Microsoft Edge', dir: path.join(base, 'Microsoft Edge/NativeMessagingHosts') },
+    ];
+  }
+  const base = xdg || path.join(home, '.config');
+  return [
+    { id: 'chrome', name: 'Google Chrome', dir: path.join(base, 'google-chrome/NativeMessagingHosts') },
+    { id: 'beta', name: 'Google Chrome Beta', dir: path.join(base, 'google-chrome-beta/NativeMessagingHosts') },
+    { id: 'canary', name: 'Google Chrome Unstable', dir: path.join(base, 'google-chrome-unstable/NativeMessagingHosts') },
+    { id: 'chromium', name: 'Chromium', dir: path.join(base, 'chromium/NativeMessagingHosts') },
+    { id: 'brave', name: 'Brave Browser', dir: path.join(base, 'BraveSoftware/Brave-Browser/NativeMessagingHosts') },
+    { id: 'edge', name: 'Microsoft Edge', dir: path.join(base, 'microsoft-edge/NativeMessagingHosts') },
   ];
 }
 
@@ -53,8 +83,8 @@ export function chromeRunning(opts = {}) {
     if (/^\d+$/.test(port) && wsPath && (!best || at > best.at)) best = { at, dir, url: `ws://127.0.0.1:${port}${wsPath}` };
   }
   if (best) return best;
-  if (denied) throw new Error(`Cannot read ${denied.file} (${denied.code}). Grant this terminal permission to access Chrome app data (macOS: Full Disk Access).`);
-  throw new Error('Chrome has remote debugging off. Turn it on at chrome://inspect/#remote-debugging');
+  if (denied) throw new Error(`Cannot read ${denied.file} (${denied.code}). Grant this terminal permission to access Chrome app data (macOS: Full Disk Access), or install the extension (chrome-pane extension install).`);
+  throw new Error('Chrome has remote debugging off. Turn it on at chrome://inspect/#remote-debugging, or install the extension (chrome-pane extension install).');
 }
 
 // The program of each browser folder above, which opens a window of one of its profiles.

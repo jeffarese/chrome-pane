@@ -44,7 +44,7 @@ function cli(name, places, args, env) {
 // The pane is another process, started by the multiplexer with its own environment: what the
 // caller was told about chrome-pane (which state folder, which browser, a log) goes along. And
 // it runs the node this one runs under: its PATH may not have one.
-const PASSED = ['CHROME_PANE_STATE', 'XDG_STATE_HOME', 'CHROME_PANE_SOCKET', 'CHROME_PANE_USER_DATA_DIR', 'CHROME_PANE_WS', 'CHROME_PANE_DEBUG', 'CHROME_PANE_TRACE', 'CHROME_PANE_HOST'];
+const PASSED = ['CHROME_PANE_STATE', 'XDG_STATE_HOME', 'CHROME_PANE_SOCKET', 'CHROME_PANE_EXT_SOCKET', 'CHROME_PANE_TRANSPORT', 'CHROME_PANE_USER_DATA_DIR', 'CHROME_PANE_WS', 'CHROME_PANE_DEBUG', 'CHROME_PANE_TRACE', 'CHROME_PANE_HOST', 'CHROME_PANE_SESSION', 'CHROME_PANE_SAME_WINDOW'];
 function viewer(viewArgs, env, more = []) {
   return ['/usr/bin/env', ...PASSED.filter((k) => env[k]).map((k) => `${k}=${env[k]}`), ...more, process.execPath, main, 'view', ...viewArgs];
 }

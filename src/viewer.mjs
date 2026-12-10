@@ -127,6 +127,15 @@ export class Viewer {
     this.dialog = null;
     this.hidden = false;         // Chrome isn't drawing the tab (it's behind another one, or its window is covered)
     this.mayFront = false;       // one automatic bring-to-front is owed: set when a tab is opened here
+    this.session = opts.session || process.env.CHROME_PANE_SESSION || null;
+    this.sameWindow = Boolean(opts.sameWindow || /^(1|true|yes)$/i.test(process.env.CHROME_PANE_SAME_WINDOW ?? ""));
+    this.everConnected = false;
+    this.reconnecting = false;
+    this.reconnectTimer = null;
+    this.reconnectDelay = 1000;
+    this.lastTab = null;         // { targetId, url } to restore on reconnect
+    this.timersStarted = false;
+    this.bridgeState = "connecting";
     // CHROME_PANE_DEBUG=<file>: what came in from the terminal and from Chrome, one line each.
     // CHROME_PANE_DEBUG logs everything, keys and addresses included. CHROME_PANE_TRACE logs
     // only what is drawn and when: safe to leave on in a pane someone types passwords in.
@@ -198,25 +207,108 @@ export class Viewer {
     this.out.on('resize', () => this.onResize());
     await this.measure();
     this.draw();
+    await this.connectAndStart();
+  }
+
+  /** Connects to the bridge (or reconnects after Chrome restarts) and restores or opens the tab. */
+  async connectAndStart(restoring = false) {
+    if (this.quitting) return;
+    clearTimeout(this.reconnectTimer);
+    this.reconnectTimer = null;
+    let cdp;
     try {
-      this.cdp = await connect(this.opts);
-    } catch (e) { return this.fail(e.message); }
+      cdp = await connect(this.opts);
+    } catch (e) {
+      if (!this.everConnected && !restoring) return this.fail(e.message);
+      return this.scheduleReconnect(e.message);
+    }
+    if (this.quitting) { cdp.close(); return; }
+    this.cdp = cdp;
     const waitMsg = 'Waiting for Chrome: accept its “Allow remote debugging?” prompt.\nIf you do not see it, switch to Chrome — it can open behind other windows.';
-    this.cdp.on('bridge', (state) => { if (state === 'waiting') this.say(waitMsg); });
-    this.cdp.on('close', (why) => this.fail(why || 'The connection to Chrome ended.'));
-    this.cdp.on('event', (method, params, sid) => this.onEvent(method, params, sid));
-    if (this.cdp.state === 'waiting') this.say(waitMsg);
-    try { await this.cdp.ready(); } catch (e) { return this.fail(e.message); }
-    await this.cdp.send('Target.setDiscoverTargets', { discover: true });
+    const onWaiting = () => { this.bridgeState = 'waiting'; this.announce(); this.say(waitMsg); };
+    cdp.on('bridge', (state) => { if (state === 'waiting') onWaiting(); });
+    cdp.on('close', (why) => {
+      if (this.cdp !== cdp || this.quitting) return;
+      if (!this.everConnected) return this.fail(why || 'The connection to Chrome ended.');
+      this.onDisconnect(why || 'The connection to Chrome ended.');
+    });
+    cdp.on('event', (method, params, sid) => { if (this.cdp === cdp) this.onEvent(method, params, sid); });
+    if (cdp.state === 'waiting') onWaiting();
+    try { await cdp.ready(); } catch (e) {
+      if (!this.everConnected && !restoring) return this.fail(e.message);
+      return this.scheduleReconnect(e.message);
+    }
+    if (this.cdp !== cdp || this.quitting) return;
+    this.everConnected = true;
+    this.reconnecting = false;
+    this.reconnectDelay = 1000;
+    this.bridgeState = 'ready';
+    this.announce();
+    await cdp.send('Target.setDiscoverTargets', { discover: true });
     // The tabs Chrome already told this connection about are not announced again: counted now.
     this.pages().then(() => this.drawBar()).catch(() => {});
-    setInterval(() => this.refreshInfo(), 2000).unref();
-    setInterval(() => this.check(), 3000).unref();
-    // A multiplexer makes a cell size up for a pane no window shows, and need not say when a
-    // window then gives it a real one (the columns and rows may stay the same): asked again.
-    // And its colours, which a change of theme changes.
-    setInterval(() => this.w(`\x1b[16t${COLORS}`), 3000).unref();
-    await this.begin();
+    if (!this.timersStarted) {
+      this.timersStarted = true;
+      setInterval(() => this.refreshInfo(), 2000).unref();
+      setInterval(() => this.check(), 3000).unref();
+      // A multiplexer makes a cell size up for a pane no window shows, and need not say when a
+      // window then gives it a real one (the columns and rows may stay the same): asked again.
+      // And its colours, which a change of theme changes.
+      setInterval(() => this.w(`\x1b[16t${COLORS}`), 3000).unref();
+    }
+    if (restoring) await this.restoreAfterReconnect();
+    else await this.begin();
+  }
+
+  onDisconnect(why) {
+    if (this.quitting || this.reconnecting) return;
+    this.reconnecting = true;
+    this.bridgeState = 'disconnected';
+    if (this.tab) this.lastTab = { targetId: this.tab.targetId, url: this.tab.url };
+    this.tab = null;
+    this.dialog = null;
+    this.announce();
+    this.scheduleReconnect(why);
+  }
+
+  scheduleReconnect(why) {
+    if (this.quitting) return;
+    this.reconnecting = true;
+    const secs = Math.max(1, Math.round(this.reconnectDelay / 1000));
+    this.say(`Disconnected from Chrome (${why}).\nReconnecting in ${secs}s…  Enter: retry now · Ctrl+Q: quit`);
+    clearTimeout(this.reconnectTimer);
+    this.reconnectTimer = setTimeout(() => {
+      this.reconnectTimer = null;
+      this.connectAndStart(true);
+    }, this.reconnectDelay);
+    this.reconnectTimer.unref?.();
+    this.reconnectDelay = Math.min(this.reconnectDelay * 2, 5000);
+  }
+
+  async restoreAfterReconnect() {
+    try {
+      const pages = await this.pages();
+      if (this.lastTab) {
+        const same = pages.find((t) => t.targetId === this.lastTab.targetId)
+          ?? (this.lastTab.url ? pages.find((t) => t.url === this.lastTab.url) : null);
+        if (same) return await this.attach(same.targetId);
+      }
+      await this.showTabs('Reconnected to Chrome.');
+    } catch (e) { this.scheduleReconnect(e.message); }
+  }
+
+  /** Opens a new tab, in a dedicated Chrome window by default so main-window tab switches do not pause the pane. */
+  async createTab(url) {
+    const cleanUrl = normalizeUrl(url) ?? 'about:blank';
+    const profile = this.opts.profile && this.cdp?.transport === 'extension' ? { profile: this.opts.profile } : {};
+    if (!this.sameWindow) {
+      try {
+        return await this.cdp.send('Target.createTarget', { url: cleanUrl, background: true, newWindow: true, ...profile });
+      } catch (e) {
+        if (profile.profile && /no connected Chrome profile/i.test(e.message)) throw e;
+      }
+    }
+    return await this.cdp.send('Target.createTarget', { url: cleanUrl, background: true, ...profile });
   }
 
   /** Asks the terminal for its cell size and whether it reports the mouse in pixels. */
@@ -232,10 +324,15 @@ export class Viewer {
     const o = this.opts;
     try {
       if (o.url) {
-        const { targetId } = await this.cdp.send('Target.createTarget', { url: normalizeUrl(o.url) ?? 'about:blank', background: true });
+        const { targetId } = await this.createTab(o.url);
         return await this.attach(targetId);
       }
-      const pages = await this.pages();
+      let pages = await this.pages();
+      if (o.profile) {
+        const wantP = String(o.profile).trim().toLowerCase();
+        const filtered = pages.filter((t) => String(t.profile || '').toLowerCase() === wantP || String(t.profileId || '').toLowerCase() === wantP);
+        if (filtered.length) pages = filtered;
+      }
       if (o.tab) {
         const want = String(o.tab).toLowerCase();
         const hit = pages.find((t) => t.targetId === o.tab) ?? pages.find((t) => `${t.title} ${t.url}`.toLowerCase().includes(want));
@@ -257,6 +354,7 @@ export class Viewer {
   async quit(code = 0) {
     if (this.quitting) return;
     this.quitting = true;
+    clearTimeout(this.reconnectTimer);
     // Detaching gives the tab its own size back before we go.
     if (this.tab?.sid && this.cdp && !this.cdp.closed) await Promise.race([this.cdp.send('Target.detachFromTarget', { sessionId: this.tab.sid }).catch(() => {}), sleep(500)]);
     await this.unpublish();
@@ -305,7 +403,8 @@ export class Viewer {
     // zoom: Chrome's zoom of this page (80% is 0.8; Chrome keeps one per site). points: the size
     // this pane gave the page, in the window's points. view: what the page shows, in CSS pixels.
     // posted: the page is the answer to a form that was sent (null: not known yet).
-    this.tab = { targetId, sid, title: targetInfo.title, url: targetInfo.url, zoom: 1, points: null, view: null, posted: null };
+    this.tab = { targetId, sid, frameId: targetId, title: targetInfo.title, url: targetInfo.url, zoom: 1, points: null, view: null, posted: null };
+    this.lastTab = { targetId, url: targetInfo.url };
     this.shownAt = Date.now();
     this.announce();
     this.mode = 'page';
@@ -321,6 +420,10 @@ export class Viewer {
     this.w(`${this.forget()}\x1b[0m\x1b[2J`);
     this.draw();
     await this.cdp.send('Page.enable', {}, sid);
+    try {
+      const ft = await this.cdp.send('Page.getFrameTree', {}, sid);
+      if (this.tab?.sid === sid && ft?.frameTree?.frame?.id) this.tab.frameId = ft.frameTree.frame.id;
+    } catch {}
     // Which request brings each page, to know the answer to a sent form (see reload). No body is kept.
     await this.cdp.send('Network.enable', { maxTotalBufferSize: 0, maxResourceBufferSize: 0 }, sid).catch(() => {});
     // The page that is there came before this looked: Chrome's history says if a form led to it.
@@ -372,7 +475,7 @@ export class Viewer {
     if (!tab || this.mode !== 'page') return;
     try {
       const { targetInfo: t } = await this.cdp.send('Target.getTargetInfo', { targetId: tab.targetId });
-      if (this.tab === tab && (t.title !== tab.title || t.url !== tab.url)) { tab.title = t.title; tab.url = t.url; this.drawBar(); }
+      if (this.tab === tab && (t.title !== tab.title || t.url !== tab.url)) { tab.title = t.title; tab.url = t.url; this.lastTab = { targetId: tab.targetId, url: tab.url }; this.drawBar(); }
     } catch {}
     await this.refreshView(tab);
   }
@@ -402,7 +505,12 @@ export class Viewer {
   /** Tells agents which tab this pane shows (none while it shows the list of tabs), and the dialog its page stopped at. */
   announce() {
     // `at` is when this pane last took a tab: a dialog opening must not make it "the latest".
-    try { registerPane(this.tab?.targetId ?? null, this.where, this.tab ? this.dialog : null, this.shownAt ?? this.startedAt, Boolean(this.tab?.posted)); } catch {}
+    const extra = {
+      ...this.where,
+      ...(this.session ? { session: this.session } : {}),
+      ...(this.bridgeState !== 'ready' ? { state: this.bridgeState } : {}),
+    };
+    try { registerPane(this.tab?.targetId ?? null, extra, this.tab ? this.dialog : null, this.shownAt ?? this.startedAt, Boolean(this.tab?.posted)); } catch {}
     this.readAgent();
   }
 
@@ -416,7 +524,7 @@ export class Viewer {
       writeAsk(`pane-${process.pid}`, null);
       const url = typeof mine.open === 'string' && Date.now() - mine.at < 15000 ? normalizeUrl(mine.open) : null;
       if (url && /^(https?:|about:blank$)/i.test(url) && !tab && this.cdp?.state === 'ready') {
-        this.cdp.send('Target.createTarget', { url, background: true }).then((r) => this.attach(r.targetId)).catch((e) => this.say(e.message));
+        this.createTab(url).then((r) => this.attach(r.targetId)).catch((e) => this.say(e.message));
       }
     }
     if (!tab) return;
@@ -536,11 +644,19 @@ export class Viewer {
     this.cdp.send('Page.bringToFront', {}, sid).catch(() => {});
   }
 
+  /** Brings this tab to the foreground in real Chrome (for native menus, file pickers, autofill). */
+  popout() {
+    const tab = this.tab;
+    if (!tab || !this.cdp || this.cdp.state !== 'ready') return;
+    this.cdp.send('ChromePane.focusTab', { targetId: tab.targetId, sessionId: tab.sid }, tab.sid).catch(() => {});
+    this.note('Opened in Chrome · switch back here any time');
+  }
+
   onEvent(method, p, sid) {
     const tab = this.tab;
     if (method.startsWith('Network.')) {
       // The request for the page itself: its method says whether a reload would send a form again.
-      if (method === 'Network.requestWillBeSent' && tab && sid === tab.sid && p.type === 'Document' && p.frameId === tab.targetId) this.setPosted(p.request?.method === 'POST');
+      if (method === 'Network.requestWillBeSent' && tab && sid === tab.sid && p.type === 'Document' && p.frameId === (tab.frameId ?? tab.targetId)) this.setPosted(p.request?.method === 'POST');
       return;
     }
     if (method !== 'Page.screencastFrame') this.debug?.('chrome', method, p.targetInfo && !this.quiet ? { title: p.targetInfo.title, url: p.targetInfo.url.slice(0, 60) } : method === 'Page.screencastVisibilityChanged' ? p.visible : '');
@@ -571,7 +687,7 @@ export class Viewer {
     } else if (method === 'Target.targetInfoChanged') {
       const t = p.targetInfo;
       this.countPage(t.targetId, isPage(t));
-      if (tab && t.targetId === tab.targetId) { tab.title = t.title; tab.url = t.url; this.drawBar(); }
+      if (tab && t.targetId === tab.targetId) { tab.title = t.title; tab.url = t.url; this.lastTab = { targetId: tab.targetId, url: tab.url }; this.drawBar(); }
       if (this.mode === 'tabs') this.refreshTabs();
     } else if (method === 'Target.targetCreated') {
       const t = p.targetInfo;
@@ -593,7 +709,7 @@ export class Viewer {
       this.refreshHistory(tab);
     } else if ((method === 'Page.frameStartedLoading' || method === 'Page.frameStoppedLoading') && tab && sid === tab.sid) {
       // The page's own frame, not one inside it: its reload button is a stop button meanwhile.
-      if (p.frameId === tab.targetId) this.setLoading(method === 'Page.frameStartedLoading');
+      if (p.frameId === (tab.frameId ?? tab.targetId)) this.setLoading(method === 'Page.frameStartedLoading');
     } else if (method === 'Page.screencastVisibilityChanged' && tab && sid === tab.sid) {
       this.setHidden(!p.visible);
     } else if (method === 'Page.javascriptDialogOpening' && tab && sid === tab.sid) {
@@ -732,6 +848,7 @@ export class Viewer {
     else if (name === 'reload') { if (page) this.reload(); }
     else if (name === 'stop') { if (page) this.cdp.send('Page.stopLoading', {}, page.sid).catch(() => {}); }
     else if (name === 'front') this.front();
+    else if (name === 'popout') this.popout();
     else if (name === 'address') {
       if (!page) return;
       // The multiplexer's own field takes the typing: it is told that it was asked for.
@@ -757,7 +874,7 @@ export class Viewer {
       // A new tab, shown here: at that address, or empty with the address field ready to be typed in.
       const url = typeof arg === 'string' && arg.trim() ? normalizeUrl(arg) : 'about:blank';
       if (!url) return;
-      this.cdp.send('Target.createTarget', { url, background: true }).then((r) => this.attach(r.targetId))
+      this.createTab(url).then((r) => this.attach(r.targetId))
         .then(() => { if (url === 'about:blank') this.act('address'); }).catch((e) => this.say(e.message));
     }
     else if (name === 'page') { if (this.mode === 'tabs') this.backToPage(); }
@@ -1105,7 +1222,10 @@ export class Viewer {
     }
     if (this.edit) return this.onEditKey(ev);
     if (this.mode === 'tabs') return this.onTabsKey(ev);
-    if (this.mode !== 'page' || !this.tab) return ev.type === 'key' && (ev.name === 'q' || ev.name === 'Escape') ? this.quit() : undefined;
+    if (this.mode !== 'page' || !this.tab) {
+      if (ev.type === 'key' && this.reconnecting && (ev.name === 'Enter' || ev.name === 'r')) { this.reconnectDelay = 1000; return void this.connectAndStart(true); }
+      return ev.type === 'key' && (ev.name === 'q' || ev.name === 'Escape') ? this.quit() : undefined;
+    }
     const sid = this.tab.sid;
     if (this.hidden) this.front();
     if (ev.type === 'paste') {
@@ -1118,6 +1238,7 @@ export class Viewer {
     if (this.resend) { this.resend = false; return this.drawBar(); }
     if (ev.ctrl && ev.name === 'l') return this.act('address');
     if (ev.ctrl && ev.name === 't') return this.act('tabs');
+    if (ev.ctrl && ev.name === 'o') return this.act('popout');
     if (ev.alt && (ev.name === 'ArrowLeft' || ev.name === 'ArrowRight')) return void this.altArrow(ev);
     for (const c of keyCalls(ev)) this.cdp.send(c.method, c.params, sid).catch(() => {});
   }
@@ -1192,7 +1313,7 @@ export class Viewer {
       const fresh = this.newTab || !this.tab;
       this.edit = null;
       if (!url) return this.tab ? this.drawBar() : void this.showTabs().catch(() => {});
-      if (fresh) return void this.cdp.send('Target.createTarget', { url, background: true }).then((r) => this.attach(r.targetId)).catch((e) => this.say(e.message));
+      if (fresh) return void this.createTab(url).then((r) => this.attach(r.targetId)).catch((e) => this.say(e.message));
       this.cdp.send('Page.navigate', { url }, this.tab.sid).catch(() => {});
     } else this.edit = editKey(this.edit, ev);
     this.drawBar();

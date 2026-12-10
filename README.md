@@ -163,8 +163,8 @@ for Windows.
 
 ## What you need
 
-- **Chrome 144 or newer** (or another Chromium browser that has
-  `chrome://inspect/#remote-debugging`).
+- **Chrome 116 or newer** with the local extension (recommended: no debugging prompts, multi-profile),
+  or **Chrome 144 or newer** with `chrome://inspect/#remote-debugging`.
 - **Node 22 or newer.**
 - **A terminal that draws pictures with the kitty graphics protocol** and reports the mouse in
   pixels: [Herdr](https://herdr.dev), Rex, Tern, Ghostty, kitty.
@@ -196,19 +196,29 @@ If it ends with "Add ~/.local/bin to your PATH", do that in your shell's startup
 PATH is fixed in its own settings (Claude Code's `env.PATH`, for one) needs that folder in it
 too, or it is told `chrome-pane: command not found`.
 
-**3. Turn on remote debugging in Chrome**, once: open `chrome://inspect/#remote-debugging` and
-switch it on.
+**3. Connect Chrome** — choose either method:
 
-**4. Try it.** In a terminal:
+- **Chrome extension (recommended — zero prompts, multiple profiles):**
+  ```sh
+  chrome-pane extension install
+  ```
+  Then, once in each Chrome profile you want connected: open `chrome://extensions`, turn on
+  **Developer mode**, click **Load unpacked**, and select the `extension/` folder printed by
+  the command. Click the **chrome-pane** toolbar icon to name a profile (e.g. `Personal`,
+  `Work`), pause/resume, or detach attached tabs. No `chrome://inspect` toggle, no Full Disk
+  Access, and no “Allow remote debugging?” prompts across Chrome restarts.
+- **Direct remote debugging (no extension):** open `chrome://inspect/#remote-debugging` and
+  switch it on. Chrome asks you to allow the connection once per Chrome start.
+
+**4. Check and try it.** In a terminal:
 
 ```sh
-chrome-pane tabs                 # lists Chrome's tabs
+chrome-pane doctor               # verifies Node, extension / Chrome CDP, multiplexer and skills
+chrome-pane tabs                 # lists Chrome's tabs (tagged by profile when multiple are connected)
 chrome-pane example.com          # shows a new tab at example.com in this terminal; Ctrl+Q quits
 ```
 
-The first time, **Chrome asks you to allow the connection**: accept it, on the computer Chrome
-runs on. chrome-pane keeps that one connection open until Chrome quits, so Chrome asks once
-per start. `chrome-pane stop` ends it.
+`chrome-pane stop` ends the bridge.
 
 Then ask an agent in Herdr, Rex or Tern to open a page in the browser pane: the pane opens to
 the right of the agent. Or type `chrome-pane --pane example.com` there yourself.
@@ -242,8 +252,9 @@ link, Herdr's name, icon, pane header and list of tabs, and the skill.
 | --- | --- |
 | `chrome-pane: command not found` | `~/.local/bin` is not on that PATH: the shell's, or the agent's (step 2). |
 | `node 22 or newer is needed`, or `Node 22 or newer is needed, and this is Node …` | Install Node 22 or newer, or name one with `CHROME_PANE_NODE=/path/to/node`. |
-| `Chrome has remote debugging off` | Step 3. With Chrome running. |
-| `Waiting for Chrome: accept its “Allow remote debugging?” prompt`, or an agent's `Chrome has not allowed the connection yet` | Chrome's prompt is open on the computer Chrome runs on, perhaps behind other windows: accept it. |
+| Anything seems off | Run `chrome-pane doctor` for a checklist and exact fix commands. |
+| `Chrome has remote debugging off` | Step 3: run `chrome-pane extension install` (recommended) or enable `chrome://inspect/#remote-debugging`. |
+| `Waiting for Chrome: accept its “Allow remote debugging?” prompt` | Accept Chrome's prompt (or switch to `chrome-pane extension install` so it never prompts again). |
 | `There is no Chrome pane, and this terminal is not one of Herdr, Rex or Tern` | The agent runs outside Herdr, Rex and Tern. Run `chrome-pane` in a terminal first; the agent's commands then act on that pane. |
 | `Rex did not open the pane: rex was not found` (or Tern's) | The agent runs with an environment that lost what its pane was given: start it from a Rex or Tern pane, or put `rex` or `tern` on its PATH. |
 
@@ -251,9 +262,11 @@ link, Herdr's name, icon, pane header and list of tabs, and the skill.
 
 ```sh
 chrome-pane                      # pick one of Chrome's open tabs
-chrome-pane example.com          # a new tab at that address
+chrome-pane example.com          # a new tab at that address (in a dedicated Chrome window)
+chrome-pane --profile Work linear.app  # open in a specific connected Chrome profile
 chrome-pane --tab github         # the open tab whose title or address has "github"
-chrome-pane tabs                 # list the tabs
+chrome-pane tabs                 # list the tabs (across all connected profiles)
+chrome-pane doctor               # diagnose setup, transport, profiles and panes
 ```
 
 | Where you run it | What happens |
@@ -266,6 +279,7 @@ chrome-pane tabs                 # list the tabs
 | **Ctrl+T** | The list of Chrome's tabs: show another, open a new one, close one (it asks first) |
 | **Ctrl+L** | Type an address, or words to search for |
 | **Ctrl+R** | Reload. On the answer to a form you sent (a payment, an order) it asks first: a reload sends the form again |
+| **Ctrl+O** | Pop out to real Chrome (focuses that tab and window for native menus, file pickers or autofill) |
 | **Alt+←**, **Alt+→** | Back, forward. In a field you are typing in, they move by a word instead |
 | **Ctrl+A**, **Ctrl+C**, **Ctrl+X**, **Ctrl+V**, **Ctrl+Z** | Select all, copy, cut, paste and undo in the page. On a Mac too, where Chrome has them on Cmd, which a terminal keeps for itself |
 | **Ctrl+Q** | Quit the viewer. The tab stays open in Chrome |
@@ -311,7 +325,7 @@ chrome-pane bar --in t4c2 back        # the pane of another terminal, or of a vi
 ```
 
 The actions are those of the bar: `back`, `forward`, `reload`, `stop`, `go <address>`, `tabs`,
-`page`, `front`, `address`, and the answers `dialog-ok`, `dialog-cancel`, `resend-yes` and
+`page`, `front`, `popout`, `address`, and the answers `dialog-ok`, `dialog-cancel`, `resend-yes` and
 `resend-no`. Three more are for Chrome's other tabs, by the ids `chrome-pane tabs --json`
 gives: `show <id>` shows that tab in the pane, `close-tab <id>` closes it in Chrome, and
 `new [address]` opens one. The viewer does an action as soon as it is asked; one it has not taken within 15
@@ -401,7 +415,8 @@ filled e12 "Email"
 
 | Command | What it prints |
 | --- | --- |
-| `open <url>`, `back`, `forward`, `reload` | The page it lands on. `open` also takes the path of a PDF, picture, HTML or text file of this computer. `reload` is refused on the answer to a sent form, which it would send again, unless it is `reload --resend`. |
+| `open <url>`, `back`, `forward`, `reload` | The page it lands on. `open` also takes `--profile <name>`, `--hidden`, `--session <name>`, or the path of a PDF, picture, HTML or text file of this computer. `reload` is refused on the answer to a sent form, which it would send again, unless it is `reload --resend`. |
+| `attach [query]` | Attaches to an existing open Chrome tab (by title/URL/id, `--active` for the frontmost tab, and optional `--profile <name>`) and prints the page. Alias: `open --tab <query>`. `close` detaches without closing your tab. |
 | `snapshot` | The controls in view under their sections and headings, each with a ref. `--all` the whole page, `--in <ref>` one part, `--text` with the text, `--urls` with the links' addresses. |
 | `find <text>` | The elements that have it, and whether each is in view, above or below. A cell of a table comes with its row, a named section with the controls in it, and look-alikes with what each is under. |
 | `read [ref\|css]` | The main text, or one part's. `--table` a table as rows. |
@@ -529,10 +544,15 @@ with. In short:
 
 ![Your Chrome, with the tabs and logins you already have, asks you before it allows one DevTools connection to the bridge. The bridge holds that connection for your user only and shares it over a unix socket with two kinds of program. A viewer, one for each pane, draws the page in the terminal: pictures go to you, your mouse and keys come back, here or on another Mac. The agent commands, one process each, give your agent a few lines of text for each command. The pane's bar says what the agent does](docs/media/how-it-works.svg)
 
-- **Bridge** (`src/bridge.mjs`). Holds the one connection Chrome approved and shares it: viewers
-  send DevTools messages over `~/.local/state/chrome-pane/bridge.sock` (your user only). A viewer
-  starts it when there is none. When a viewer goes, the bridge detaches what it attached, which
-  gives the tab its own size back.
+- **Extension & Native Messaging** (`extension/`, `src/native-host.mjs`, `src/ext-hub.mjs`). Each
+  Chrome profile where the extension is enabled runs a local Native Messaging host listening on
+  `~/.local/state/chrome-pane/ext/<pid>.sock` (mode `0600`). `ExtHub` connects to all running
+  profiles simultaneously, discovers newly opened profiles live, and multiplexes concurrent viewer
+  and agent DevTools sessions onto ref-counted `chrome.debugger` attachments.
+- **Bridge** (`src/bridge.mjs`). Connects via `ExtHub` when the extension is running (zero
+  prompts), or falls back to Chrome's `DevToolsActivePort` WebSocket. Shares the connection over
+  `~/.local/state/chrome-pane/bridge.sock` (your user only), detaching sessions when viewers go.
+  Viewers auto-reconnect if Chrome restarts.
 - **Viewer** (`src/viewer.mjs`). Asks Chrome for a screencast of the tab, sized to the pane, and
   draws each frame with the kitty graphics protocol. Mouse reports and keys from the terminal
   become DevTools input events. It reports itself as `chrome` (OSC 7501) with the page's title,
@@ -558,10 +578,10 @@ with. In short:
 
 - **It is the real tab.** While a viewer shows it, the page has the pane's size, in Chrome too
   (`--mirror` keeps Chrome's size and scales the picture instead).
-- **Chrome draws only the tab in front** of a window it can see. A tab opened here is brought to
-  the front in Chrome once; if you later switch tabs in Chrome, the viewer pauses and says so,
-  and a click or key in it brings the tab forward again (`--no-front` never does). Two viewers on
-  two tabs of the same Chrome window take turns for the same reason.
+- **Chrome draws only the tab in front** of a window it can see. New pane tabs open in a
+  dedicated unfocused Chrome window by default (`--same-window` opts out), so switching tabs in
+  your main Chrome window does not pause the pane. If a tab is still behind another in its own
+  window, the viewer pauses and a click or key brings it forward (`--no-front` never does).
 - Chrome may show that it is being debugged while the bridge is connected.
 - **A hidden tab is a background tab**, and Chrome slows those down: their timers run once a
   second at most, and more rarely after a few minutes. A page gets there, later: an action may
@@ -569,14 +589,15 @@ with. In short:
   also discard a background tab to save memory; the agent is told so.
 - A tab that a page in a hidden tab opens (a sign-in window, a link to a new tab) is Chrome's to
   place, and may come to the front in your Chrome.
-- Outside a multiplexer there is no "this tab" to tell agents apart by: two agents there share
-  the pane or hidden tab used last.
+- Outside a multiplexer (or with parallel agents in the same tab), pass `--session <name>` (or
+  set `CHROME_PANE_SESSION`) so each agent keeps its own tab.
 - Native menus (a `<select>`'s list, the file picker, right-click menus) are drawn by the
-  system, not the page, so they don't appear. An agent's `select` works all the same. In Herdr,
-  right-click opens Herdr's own menu.
+  system, not the page, so they don't appear. Press **Ctrl+O** to pop the tab out in real Chrome
+  whenever you need one. An agent's `select` works all the same. In Herdr, right-click opens
+  Herdr's own menu.
 - In Rex, a click on a pane that does not have the keyboard gives it the keyboard: the page gets
   the next one.
-- Cmd shortcuts belong to the terminal app; Ctrl+Q, Ctrl+T, Ctrl+L and Ctrl+R belong to the
+- Cmd shortcuts belong to the terminal app; Ctrl+Q, Ctrl+T, Ctrl+L, Ctrl+R and Ctrl+O belong to the
   viewer. No sound, and video is a slideshow.
 - An agent's `snapshot` lists what the page marks as a control. Something clickable that is only
   a styled `<div>` is not in it: `find <text>` gives its ref.

@@ -3,7 +3,8 @@ import test from 'node:test';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { keyEvent, webAddress, words } from '../src/agent.mjs';
+import { keyEvent, selectTab, webAddress, words } from '../src/agent.mjs';
+import { listPanes, registerPane, unregisterPane } from '../src/panes.mjs';
 import { whereAmI } from '../src/hosts.mjs';
 
 test('a batch line splits into words, quotes keeping them together', () => {
@@ -54,4 +55,36 @@ test('a pane that chrome-pane opened knows where it is without asking Herdr', ()
   // The core that starts a pane may have no hc on its PATH: the place comes with the pane.
   assert.deepEqual(whereAmI({ HC_TERMINAL_ID: 't9', CHROME_PANE_SPACE: 'sp1', CHROME_PANE_TAB: 'tb2', PATH: '/nowhere' }), { space: 'sp1', tab: 'tb2', terminal: 't9' });
   assert.throws(() => whereAmI({}), /not a Herdr terminal/);
+});
+
+test('selectTab picks active/frontmost tab, exact id, unique substring, and reports ambiguity clearly', () => {
+  const tabs = [
+    { targetId: 'tab-1', title: 'Inbox - Mail', url: 'https://mail.example.com/', active: true, focusedWindow: false },
+    { targetId: 'tab-2', title: 'PR #42 - GitHub', url: 'https://github.com/org/repo/pull/42', active: true, focusedWindow: true },
+    { targetId: 'tab-3', title: 'Issues - GitHub', url: 'https://github.com/org/repo/issues', active: false, focusedWindow: true },
+  ];
+  assert.equal(selectTab(tabs, '', true).targetId, 'tab-2');
+  assert.equal(selectTab(tabs, 'tab-1').targetId, 'tab-1');
+  assert.equal(selectTab(tabs, 'PR #42').targetId, 'tab-2');
+  assert.throws(() => selectTab(tabs, 'github'), /2 open Chrome tabs match/);
+  assert.throws(() => selectTab(tabs, 'nonexistent'), /no open Chrome tab matches/);
+});
+
+test('listPanes isolates named sessions', () => {
+  const prevState = process.env.CHROME_PANE_STATE;
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'cp-sess-'));
+  process.env.CHROME_PANE_STATE = tmp;
+  try {
+    registerPane('tab-a', { session: 'alpha' });
+    // Register with our own pid (node test runner), so listPanes keeps it if pid is ours.
+    const dir = path.join(tmp, 'panes');
+    const saved = JSON.parse(fs.readFileSync(path.join(dir, `${process.pid}.json`), 'utf8'));
+    assert.equal(saved.session, 'alpha');
+    assert.equal(listPanes({ session: 'beta' }).length, 0);
+  } finally {
+    unregisterPane();
+    if (prevState === undefined) delete process.env.CHROME_PANE_STATE;
+    else process.env.CHROME_PANE_STATE = prevState;
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
 });

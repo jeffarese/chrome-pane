@@ -174,6 +174,21 @@ code, text, _ = run('close')
 _, status = os.waitpid(pid, 0)
 step('close: the pane goes, the tab stays', code == 0 and 'tab stays open' in text and any(t['id'] == target for t in tabs()))
 
+code, text, _ = run('attach', target)
+step('attach: connects to an existing open Chrome tab', code == 0 and 'Pop' in text)
+code, text, _ = run('close')
+step('close after attach: detaches without closing the user\'s existing tab', code == 0 and any(t['id'] == target for t in tabs()))
+
+code1, text1, _ = run('open', site + '/next', '--session', 'alpha')
+code2, text2, _ = run('open', site + '/pop', '--session', 'beta')
+_, snap1, _ = run('snapshot', '--session', 'alpha')
+_, snap2, _ = run('snapshot', '--session', 'beta')
+step('sessions: parallel named sessions keep separate tabs', code1 == 0 and code2 == 0 and 'Second page' in snap1 and 'Pop' in snap2)
+run('close', '--session', 'alpha')
+code3, snap2b, _ = run('snapshot', '--session', 'beta')
+run('close', '--session', 'beta')
+step('sessions: closing one session leaves the other untouched', code3 == 0 and 'Pop' in snap2b)
+
 code, text, _ = run('open', site + '/next')
 held = [p for p in panes() if p.get('hidden')]
 second = held[0] if held else {}

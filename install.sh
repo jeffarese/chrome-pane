@@ -12,6 +12,7 @@ if [ "${1:-}" = "--remove" ]; then
   [ -L "$link" ] && rm "$link"
   [ -d "${HERDR_APP_HOME:-$HOME/.config/herdr-app}" ] && "$here/bin/chrome-pane" herdr --remove || :
   "$here/bin/chrome-pane" skill remove || :
+  "$here/bin/chrome-pane" extension remove >/dev/null 2>&1 || :
   echo "Removed chrome-pane."
   exit 0
 fi
@@ -22,3 +23,4 @@ echo "Linked $link"
 if [ -d "${HERDR_APP_HOME:-$HOME/.config/herdr-app}" ]; then "$here/bin/chrome-pane" herdr; fi
 "$here/bin/chrome-pane" skill install
 case ":$PATH:" in *":$bin:"*) ;; *) echo "Add $bin to your PATH." ;; esac
+echo "Tip: for zero debugging prompts and multi-profile support, run: chrome-pane extension install"

@@ -5,10 +5,13 @@ that connection can read and drive every tab: treat it like your browser's sessi
 
 ## What protects it
 
-- **Chrome asks you first.** The connection uses Chrome's own switch
-  (`chrome://inspect/#remote-debugging`) and its "Allow remote debugging?" prompt, on the
-  computer Chrome runs on. chrome-pane never starts Chrome with a debugging port of its own and
-  never copies your profile.
+- **Explicit opt-in per browser or profile.** With the Chrome extension (`chrome-pane extension install`),
+  only profiles where you explicitly install the extension connect over local Native Messaging
+  (`~/.local/state/chrome-pane/ext/<pid>.sock`, mode `0600`); the toolbar popup shows attached tabs
+  and lets you detach all or pause at any time (see [PRIVACY.md](PRIVACY.md)). Without the extension,
+  chrome-pane uses Chrome's own switch (`chrome://inspect/#remote-debugging`) and its "Allow remote
+  debugging?" prompt. chrome-pane never starts Chrome with a debugging port of its own and never copies
+  your profile.
 - **Nothing listens on the network.** The bridge serves one unix socket,
   `~/.local/state/chrome-pane/bridge.sock`, in a folder only your user can open (mode `0700`,
   the socket `0600`). Watching from another computer goes through Herdr's own connection: what

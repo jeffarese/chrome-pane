@@ -10,9 +10,9 @@
 // Chrome stays as they left it. Chrome slows such a tab down (its timers run once a second at
 // most, its animation frames stop), which a page mostly gets through, more slowly.
 //
-// It goes when it is told to (`chrome-pane close`, which closes the tabs it opened), when a pane
-// shows its tab (`chrome-pane show`: the person has it now), when the bridge goes, and after a
-// while with no agent at work in it.
+// It goes when it is told to (`chrome-pane close`, which closes only the tabs it opened — never
+// an existing tab attached with `attach`), when a pane shows its tab (`chrome-pane show`: the
+// person has it now), when the bridge goes, and after a while with no agent at work in it.
 import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import { connect } from './cdp.mjs';
@@ -29,7 +29,7 @@ const idleMs = () => (Number(process.env.CHROME_PANE_HIDDEN_IDLE) > 0 ? Number(p
 export class Holder {
   constructor(opts = {}) {
     this.opts = opts;
-    this.tab = null;             // { targetId, sid }
+    this.tab = null;             // { targetId, sid, frameId }
     this.owned = new Set();      // the tabs it opened, closed when it is told to close
     this.backTo = null;          // the tab whose page opened the one shown, to go back to when it closes
     this.dialog = null;
@@ -42,7 +42,13 @@ export class Holder {
 
   /** Tells agents which tab it holds, as a pane does: hidden, so they know there is nothing to look at. */
   announce() {
-    const extra = { hidden: true, ...(this.state !== 'ready' ? { state: this.state } : {}), ...(!this.tab && this.lost ? { lost: this.lost } : {}) };
+    const session = this.opts.session || process.env.CHROME_PANE_SESSION || null;
+    const extra = {
+      hidden: true,
+      ...(session ? { session } : {}),
+      ...(this.state !== 'ready' ? { state: this.state } : {}),
+      ...(!this.tab && this.lost ? { lost: this.lost } : {}),
+    };
     try { registerPane(this.tab?.targetId ?? null, { ...this.where, ...extra }, this.tab ? this.dialog : null, this.shownAt ?? this.startedAt, this.posted); } catch {}
   }
 
@@ -55,7 +61,12 @@ export class Holder {
       fs.mkdirSync(notesDir(), { recursive: true, mode: 0o700 });
       fs.watch(notesDir(), () => this.readAsk()).unref?.();
     } catch {}
-    try { this.cdp = await connect(this.opts); } catch { return this.quit(); }
+    try { this.cdp = await connect(this.opts); } catch (e) {
+      this.lost = e.message;
+      this.announce();
+      await sleep(3000);
+      return this.quit();
+    }
     const waiting = () => { this.state = 'waiting'; this.announce(); };
     this.cdp.on('bridge', (state) => { if (state === 'waiting') waiting(); });
     if (this.cdp.state === 'waiting') waiting();
@@ -65,12 +76,24 @@ export class Holder {
     // From now, not from Chrome's approval: a holder left waiting on the prompt goes when unused
     // too, and does not open its address hours later.
     setInterval(() => this.check(), 1000).unref();
-    try { await this.cdp.ready(); } catch { return this.quit(); }
+    try { await this.cdp.ready(); } catch (e) {
+      this.lost = e.message;
+      this.announce();
+      await sleep(3000);
+      return this.quit();
+    }
     this.state = 'ready';
     this.announce();
     await this.cdp.send('Target.setDiscoverTargets', { discover: true });
-    const url = normalizeUrl(this.opts.url ?? '') ?? 'about:blank';
-    try { await this.open(url); } catch (e) {
+    try {
+      if (this.opts.tab) {
+        // Attaching to an existing tab: never added to `this.owned`, so `close` leaves it open in Chrome.
+        await this.attach(this.opts.tab);
+      } else {
+        const url = normalizeUrl(this.opts.url ?? '') ?? 'about:blank';
+        await this.open(url);
+      }
+    } catch (e) {
       // Said to the agent that waits for the tab, then gone: there is nothing to hold.
       this.lost = e.message;
       this.announce();
@@ -80,9 +103,13 @@ export class Holder {
   }
 
   async open(url) {
-    const targetId = this.opts.profile
-      ? await this.openInProfile(url, this.opts.profile)
-      : (await this.cdp.send('Target.createTarget', { url, background: true })).targetId;
+    let targetId;
+    if (this.opts.profile && this.cdp.transport !== 'extension') {
+      targetId = await this.openInProfile(url, this.opts.profile);
+    } else {
+      const params = { url, background: true, ...(this.opts.profile ? { profile: this.opts.profile } : {}) };
+      targetId = (await this.cdp.send('Target.createTarget', params)).targetId;
+    }
     this.owned.add(targetId);
     await this.attach(targetId);
   }
@@ -111,7 +138,7 @@ export class Holder {
   async attach(targetId, backTo = null) {
     await this.detach();
     const { sessionId: sid } = await this.cdp.send('Target.attachToTarget', { targetId, flatten: true });
-    this.tab = { targetId, sid };
+    this.tab = { targetId, sid, frameId: targetId };
     this.backTo = backTo;
     this.dialog = null;
     this.posted = false;
@@ -119,6 +146,10 @@ export class Holder {
     this.shownAt = Date.now();
     this.announce();
     await this.cdp.send('Page.enable', {}, sid);
+    try {
+      const ft = await this.cdp.send('Page.getFrameTree', {}, sid);
+      if (this.tab?.sid === sid && ft?.frameTree?.frame?.id) this.tab.frameId = ft.frameTree.frame.id;
+    } catch {}
     // Which request brings each page, to know the answer to a sent form. No body is kept.
     await this.cdp.send('Network.enable', { maxTotalBufferSize: 0, maxResourceBufferSize: 0 }, sid).catch(() => {});
     await this.cdp.send('Emulation.setFocusEmulationEnabled', { enabled: true }, sid).catch(() => {});
@@ -155,7 +186,7 @@ export class Holder {
   async onEvent(method, p, sid) {
     const tab = this.tab;
     if (method === 'Network.requestWillBeSent') {
-      if (tab && sid === tab.sid && p.type === 'Document' && p.frameId === tab.targetId) {
+      if (tab && sid === tab.sid && p.type === 'Document' && p.frameId === (tab.frameId ?? tab.targetId)) {
         const posted = p.request?.method === 'POST';
         if (posted !== this.posted) { this.posted = posted; this.announce(); }
       }
