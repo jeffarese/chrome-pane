@@ -14,6 +14,7 @@ const distDir = path.join(root, 'dist');
 const manifest = JSON.parse(fs.readFileSync(path.join(srcDir, 'manifest.json'), 'utf8'));
 const version = manifest.version;
 if (!version) throw new Error('extension/manifest.json has no version');
+if ((manifest.description || '').length > 132) throw new Error(`manifest description too long (${manifest.description.length} > 132)`);
 
 const files = [
   'background.js',

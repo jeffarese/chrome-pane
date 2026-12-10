@@ -14,7 +14,7 @@ export const NATIVE_HOST_NAME = 'com.chromepane.bridge';
 export const EXTENSION_DIR = fileURLToPath(new URL('../extension', import.meta.url));
 const NATIVE_HOST_JS = fileURLToPath(new URL('./native-host.mjs', import.meta.url));
 // Once published to the Chrome Web Store, set the permanent Store extension ID here (or via --store-id).
-export const STORE_EXTENSION_ID = process.env.CHROME_PANE_STORE_EXTENSION_ID || '';
+export const STORE_EXTENSION_ID = process.env.CHROME_PANE_STORE_EXTENSION_ID || 'jkloajnlmjeajalcdbdbogfondbnjkpl';
 
 /** Computes Chrome's deterministic 32-char extension ID from the manifest's base64 public key. */
 export function extensionIdFromKey(keyB64) {

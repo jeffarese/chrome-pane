@@ -2,7 +2,7 @@
   "manifest_version": 3,
   "name": "chrome-pane",
   "version": "0.2.0",
-  "description": "Connect your Chrome profile to chrome-pane over local Native Messaging — show and drive tabs in a terminal pane with no debugging prompts.",
+  "description": "Connect Chrome to chrome-pane over local Native Messaging — view and drive tabs in a terminal pane with no debugging prompts.",
   "homepage_url": "https://github.com/jeffarese/chrome-pane",
   "minimum_chrome_version": "116",
   "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAjhsoLaXLQO2MMsaQXgzRXbX+26Nk4i5Cd194PZizj1epR8m5n8Yp2vP2//jSnkE5CeEeS0p8p1z/5Y+jY1A3w0Lzaj8+qpu7j4/BxBssdyfrKLYziV6yldk5BZMXA+w1cgGGCjfvBj/A6xa1xNkiALlOIlGnzSovWuBl1R1jAlzoGmuOzaq5NVpkN2W2n/xY6DajAaFyeveqYs+cjvg+zNu/Phi7iyZomAamKqtgux1RkYJYUXg+pba09OyjkgtM8ZJGWiAfagZm5rP4QDWGzpvLfD8N7uk5ETuu1TqraNL7hgOm6y0FMPmFDyAhlivYNF8kWfEi2RZspTEwhd3mUwIDAQAB",

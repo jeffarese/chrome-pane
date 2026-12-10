@@ -202,9 +202,9 @@ too, or it is told `chrome-pane: command not found`.
   ```sh
   chrome-pane extension install
   ```
-  Then, once in each Chrome profile you want connected: open `chrome://extensions`, turn on
-  **Developer mode**, click **Load unpacked**, and select the `extension/` folder printed by
-  the command. Click the **chrome-pane** toolbar icon to name a profile (e.g. `Personal`,
+  Then install the **chrome-pane** extension in each Chrome profile you want connected — from
+  the [Chrome Web Store](https://chromewebstore.google.com/detail/chrome-pane/jkloajnlmjeajalcdbdbogfondbnjkpl)
+  (or unpacked from `extension/` in `chrome://extensions` with Developer mode on). Click the **chrome-pane** toolbar icon to name a profile (e.g. `Personal`,
   `Work`), pause/resume, or detach attached tabs. No `chrome://inspect` toggle, no Full Disk
   Access, and no “Allow remote debugging?” prompts across Chrome restarts.
 - **Direct remote debugging (no extension):** open `chrome://inspect/#remote-debugging` and
