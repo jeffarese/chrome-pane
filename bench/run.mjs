@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // Runs the browser benchmark: every method on every task, a few rounds, one headless Claude Code
 // run each, one at a time on the same Chrome. See bench/README.md.
-import { spawn, spawnSync } from 'node:child_process';
+import { spawn } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -27,7 +27,8 @@ const HELP = `node bench/run.mjs [options]
   --effort level     passed to claude --effort (default: the CLI's own)
   --timeout s        a run's limit in seconds (default 480)
   --max-turns n      (default 60)
-  --runner r         agp or claude (default agp when it is installed)
+  --runner r         Claude-compatible executable (default claude)
+  --runner-arg arg   prepend one argument to the runner (repeatable)
   --out dir          (default bench/results/<date-time>)
   --port n           the test site's port (default 47811)
   --latency ms       every answer of the test site comes this late, give or take 30% (default 0)
@@ -48,7 +49,14 @@ function parseArgs(argv) {
       case '--effort': o.effort = next(); break;
       case '--timeout': o.timeout = Number(next()); break;
       case '--max-turns': o.maxTurns = Number(next()); break;
-      case '--runner': o.runner = next(); break;
+      case '--runner':
+      case '--runner-arg': {
+        const value = next();
+        if (!value) { console.error(`missing value for ${a}`); process.exit(2); }
+        if (a === '--runner') o.runner = value;
+        else (o.runnerArgs ??= []).push(value);
+        break;
+      }
       case '--out': o.out = next(); break;
       case '--port': o.port = Number(next()); break;
       case '--latency': o.latency = Number(next()); break;
@@ -67,7 +75,7 @@ const opts = parseArgs(process.argv.slice(2));
 const methods = opts.methods ?? Object.keys(METHODS);
 for (const m of methods) if (!METHODS[m]) { console.error(`no method ${m}`); process.exit(2); }
 const tasks = (opts.tasks ?? TASKS.map((t) => t.id)).map((id) => taskById(id) ?? (console.error(`no task ${id}`), process.exit(2)));
-const runner = opts.runner ?? (spawnSync('which', ['agp']).status === 0 ? 'agp' : 'claude');
+const runner = opts.runner ?? 'claude';
 const stamp = new Date().toISOString().replace(/[:T]/g, '-').slice(0, 19);
 const out = path.resolve(opts.out ?? path.join(root, 'bench/results', stamp));
 
@@ -115,7 +123,7 @@ function command(method, task, run) {
     '--allowedTools', ...m.allowed,
   ];
   const env = { ...process.env, ...(m.env?.(ctx) ?? {}), CLAUDE_CODE_DISABLE_CLAUDE_MDS: '1', CLAUDE_CODE_DISABLE_AUTO_MEMORY: '1' };
-  return runner === 'agp' ? { cmd: 'agp', args: ['--on-limit', 'fail', ...args], env } : { cmd: 'claude', args, env };
+  return { cmd: runner, args: [...(opts.runnerArgs ?? []), ...args], env };
 }
 
 if (opts.dryRun) {
@@ -178,7 +186,7 @@ async function runOne(method, task, rep, warmup = false) {
   const check = (() => { try { return task.verify(run, m.reply); } catch (e) { return { pass: false, reason: `check failed: ${e.message}` }; } })();
   const need = METHODS[method].mcp;
   let outcome, reason = check.reason;
-  if (code === 75) [outcome, reason] = ['infra', 'every account is at a limit (agp exit 75)'];
+  if (code === 75) [outcome, reason] = ['infra', 'temporary runner failure (exit 75)'];
   else if (m.initMs === null) [outcome, reason] = ['infra', `claude did not start: ${stderr.trim().split('\n').pop() ?? ''}`];
   else if (need && !m.mcp.includes(`${need}:connected`)) [outcome, reason] = ['infra', `MCP server ${need} not connected (${m.mcp.join(', ') || 'none'})`];
   else if (check.pass) outcome = 'pass';

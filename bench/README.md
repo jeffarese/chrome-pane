@@ -12,6 +12,10 @@ the other ways an agent can drive a browser. It is two benchmarks:
 
 ## Run it
 
+The benchmark uses `claude` by default. To use a compatible wrapper, pass
+`--runner my-wrapper` and repeat `--runner-arg` for each prefix argument.
+Check the command with `--dry-run` before starting a benchmark.
+
 From a terminal of Herdr, Rex or Tern (chrome-pane's agent commands need one to open their pane),
 with Chrome's remote debugging on and chrome-pane's bridge allowed:
 
