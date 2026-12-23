@@ -7,7 +7,7 @@
 // and sends the same actions back: see Viewer.act.
 import { oneLine, shortAddress, width } from './util.mjs';
 
-const seg = (text, style = 'bar', act = null) => ({ text, style, act });
+export const seg = (text, style = 'bar', act = null) => ({ text, style, act });
 const widthOf = (segs) => segs.reduce((n, s) => n + width(s.text), 0);
 
 /** What a button does, said in the address field while the mouse is on it. */
@@ -35,7 +35,7 @@ export function cut(s, cols) {
 }
 
 /** The pieces cut to `room` cells, and padded to exactly that with `style`. */
-function fill(segs, room, style) {
+export function fill(segs, room, style) {
   const out = [];
   let left = room;
   for (const s of segs) {
@@ -79,7 +79,9 @@ function editField(e, room) {
 /**
  * The bar as pieces that add up to exactly `cols` cells. `s` is what the viewer knows:
  * { mode, url, title, loading, back, fwd, tabs, agent, dialog, resend, hidden, notice, closing,
- *   edit: { text, cur, all } | null, hot } — hot being the button under the mouse.
+ *   edit: { text, cur, all } | null, hot, needs, news, need, screens } — hot being the button
+ * under the mouse, needs and news how many other tabs need the person, or have something new;
+ * need what this one needs them for ({ kind, text, seen }); screens there when the pane shows several.
  */
 export function barParts(s, cols) {
   if (cols <= 0) return [];
@@ -102,7 +104,7 @@ export function barParts(s, cols) {
     groups = [[button('Close it', 'close-yes'), seg(' '), button('Keep it', 'close-no'), seg(' ')], [seg('x again · any other key ', 'hint')]];
   } else if (s.mode === 'tabs') {
     mid = says('Chrome tabs', 'title');
-    groups = [[seg(' Esc back ', 'hint', 'page')], [seg(' n new tab ', 'hint', 'newtab')], [seg(' q quit ', 'hint')], [seg(' ↑↓ move · Enter show · x close tab ', 'hint')]];
+    groups = [[seg(' Esc back ', 'hint', 'page')], [seg(' n new tab ', 'hint', 'newtab')], [seg(' q quit ', 'hint')], [seg(` ↑↓ move · Enter show · s beside · ${s.screens ? 'z one/all · ' : ''}x close tab `, 'hint')]];
   } else if (s.mode === 'page' && s.resend) {
     mid = says('This page answers a form you sent: a reload sends the form again.');
     groups = [[button('Send it again', 'resend-yes'), seg(' '), button('Leave it', 'resend-no'), seg(' ')], [seg('Ctrl+R again · any other key ', 'hint')]];
@@ -115,10 +117,16 @@ export function barParts(s, cols) {
     left = [seg(' ‹ ', s.back ? 'btn' : 'off', s.back ? 'back' : null), seg(' › ', s.fwd ? 'btn' : 'off', s.fwd ? 'forward' : null),
       s.loading ? seg(' ✕ ', 'btn', 'stop') : seg(' ↻ ', 'btn', 'reload'), seg(' ')];
     const page = addressSegs(s.url);
+    // What the tab needs the person for. Of several tabs each says its own, in the line over it.
+    const asks = s.need && !s.screens && s.need.kind !== 'dialog';
     const tip = TIPS[s.hot], sep = seg('  ·  ', 'dim', 'address');
     mid = (room) => {
       const inner = Math.max(0, room - 2);
       let segs;
+      if (asks) {
+        const style = s.need.seen ? 'strong' : 'alert', pad = s.need.seen ? 'field' : 'alert';
+        return [seg(' ', pad, 'address'), ...fill([seg(`! ${oneLine(s.need.text)}`, style)], inner, pad).map((p) => ({ ...p, act: 'address' })), seg(' ', pad, 'address')];
+      }
       if (s.agent) {
         segs = [seg(`● Agent: ${s.agent}`, 'agent', 'address')];
         const about = s.title ? [seg(oneLine(s.title), 'dim', 'address')] : page.map((p) => ({ ...p, style: 'dim' }));
@@ -134,9 +142,11 @@ export function barParts(s, cols) {
     };
     const tabs = s.tabs > 0 ? `${s.tabs} tab${s.tabs === 1 ? '' : 's'}` : 'tabs';
     // The keys go first, well before the page's address is cut.
-    groups = [[seg(' ')], [seg(` ${tabs} `, 'btn', 'tabs')], [seg(' ^L address · ^T tabs · ^Q quit ', 'hint')]];
+    const mark = s.needs > 0 ? '! ' : s.news > 0 ? '• ' : '';
+    groups = [[seg(' ')], [seg(` ${mark}${tabs} `, s.needs > 0 ? 'alert' : 'btn', 'tabs')], [seg(' ^L address · ^T tabs · ^Q quit ', 'hint')]];
     groups[1].need = 24;
     groups[2].need = 60;
+    if (asks) groups.splice(1, 0, [s.need.kind === 'crash' ? button('Reload', 'reload') : button('Done', 'need-done'), seg(' ')]);
   } else {
     mid = says('Chrome', 'title');
   }
@@ -166,6 +176,9 @@ export function actAt(parts, col) {
 const mix = (a, b, t) => a.map((v, i) => Math.round(v + (b[i] - v) * t));
 const on = (fg, bg) => `38;2;${fg.join(';')};48;2;${bg.join(';')}`;
 
+// What needs the person: black on amber, which stands out of a dark terminal and of a light one.
+const ALERT = '1;38;2;30;20;0;48;2;245;185;66';
+
 /**
  * How each piece looks, as the numbers of an SGR sequence. With the terminal's own colours
  * (`fg` and `bg`, [r, g, b] each), the bar is a shade off the background, as a toolbar is,
@@ -174,17 +187,18 @@ const on = (fg, bg) => `38;2;${fg.join(';')};48;2;${bg.join(';')}`;
 export function looks(fg, bg) {
   if (!fg || !bg) {
     return { bar: '7', title: '7;1', btn: '7', off: '7;2', hint: '7', hot: '7;4', btn2: '0;1', agent: '7;1',
-      field: '7', strong: '7', dim: '7', edit: '7', sel: '0', cursor: '0' };
+      field: '7', strong: '7', dim: '7', edit: '7', sel: '0', cursor: '0', lit: '7;1', alert: ALERT };
   }
   const bar = mix(bg, fg, 0.12), field = mix(bg, fg, 0.035), faint = mix(fg, bg, 0.5);
   return {
     bar: on(mix(fg, bg, 0.12), bar), title: `1;${on(fg, bar)}`, btn: on(fg, bar), off: on(mix(fg, bg, 0.7), bar), hint: on(faint, bar),
-    hot: on(fg, mix(bg, fg, 0.3)), btn2: on(fg, mix(bg, fg, 0.28)), 
+    hot: on(fg, mix(bg, fg, 0.3)), btn2: on(fg, mix(bg, fg, 0.28)),
+    lit: `1;${on(fg, mix(bg, fg, 0.24))}`, alert: ALERT,
     field: on(faint, field), agent: `33;48;2;${field.join(';')}`, strong: on(fg, field), dim: on(faint, field), edit: on(fg, field), sel: on(fg, mix(bg, fg, 0.32)), cursor: on(bg, fg),
   };
 }
 
-const PRESSABLE = new Set(['btn', 'btn2', 'hint']);
+const PRESSABLE = new Set(['btn', 'btn2', 'hint', 'alert']);
 
 /** The pieces as what is written to the terminal. `hot`: the action of the button under the mouse. */
 export function paint(parts, look, hot = null) {

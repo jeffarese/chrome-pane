@@ -116,8 +116,10 @@ site = 'http://127.0.0.1:%d' % server.server_address[1]
 
 env = dict(os.environ, CHROME_PANE_STATE=state, TERM='xterm-256color')
 # Outside Herdr: the agent's commands then take the pane used last, which is this one.
-for name in ('HC_TERMINAL_ID', 'HC_SCOPE', 'HC_TERMINAL_SOCKET', 'CHROME_PANE_SOCKET', 'CHROME_PANE_WS', 'CHROME_PANE_USER_DATA_DIR'):
+for name in ('HC_TERMINAL_ID', 'HC_SCOPE', 'HC_TERMINAL_SOCKET', 'CHROME_PANE_SOCKET', 'CHROME_PANE_WS'):
     env.pop(name, None)
+# Whatever a command starts by itself is started on the throwaway Chrome, never on the person's.
+env['CHROME_PANE_USER_DATA_DIR'] = profile
 pid, fd = pty.fork()
 if pid == 0:
     os.execve(launcher, [launcher, 'view', site + '/', '--user-data-dir', profile], env)
@@ -211,6 +213,7 @@ step('fill: says what it did and what changed', code == 0 and text == 'filled %s
 step('the pane says an agent is acting, in its bar (and never to Herdr, which would scroll the page)', shown(b'Agent: fill', 3, n) and b'state=working' not in out)
 code, text, _ = run('fill', pw, 'secret')
 step('fill: a password is refused', code == 1 and 'ask the person' in text and value('document.getElementById("pw").value') == 'hunter2')
+step('and the pane asks the person, in its bar', shown('! Type "Password" here'.encode(), 3) and shown(b'state=blocked', 3))
 code, text, _ = run('fill', card, '4111111111111111')
 step('fill: a card number is refused', code == 1 and 'ask the person' in text)
 code, text, _ = run('select', colour, 'blue')
@@ -331,7 +334,7 @@ code, text, _ = run('wait', 'Long', '--timeout', 'soon')
 step('wait: a limit that is no number is refused', code == 1 and '--timeout' in text)
 code, text, _ = run('open', 'file:///etc/passwd')
 code2, text2, _ = run('open', 'javascript:alert(1)')
-step('open: only the web', code == 1 and code2 == 1 and 'http and https' in text2 and value('location.pathname') == '/long')
+step('open: only the web, and files Chrome shows', code == 1 and 'files of these kinds only' in text and code2 == 1 and 'http and https' in text2 and value('location.pathname') == '/long')
 code, text, _ = run('eval', '1 + 1')
 step('eval: says where the answer comes from', code == 0 and text == 'from %s:\n2\n' % site)
 code, text, _ = run('snapshot', '--bogus')

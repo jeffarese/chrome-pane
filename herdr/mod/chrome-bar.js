@@ -94,7 +94,8 @@ export class ChromeBar {
   /** Tells the viewer that this header draws the controls. */
   claim() {
     this.claimedAt = Date.now();
-    this.send("native", this.popup ? "on tabs" : "on");
+    // An older viewer knows "on" and "on tabs" only.
+    this.send("native", `on${this.popup ? " tabs" : ""}${this.state?.needs !== undefined ? " needs" : ""}`);
   }
 
   /** Chrome's tabs: in a popup at the mouse (or under the top, asked for with a key), else in the pane. */
@@ -105,7 +106,8 @@ export class ChromeBar {
     const cut = address.lastIndexOf("/");
     openOverlay({
       mod: TABS, kind: "popup", width: 460, height: 0.7, ...(key ? { at: "top", offset: 48 } : {}),
-      props: { cli: s.cli, on: cut < 0 ? null : address.slice(0, cut), terminal: address.slice(cut + 1), tab: s.tab ?? null },
+      // needs: a viewer that says it can show several tabs at once.
+      props: { cli: s.cli, on: cut < 0 ? null : address.slice(0, cut), terminal: address.slice(cut + 1), tab: s.tab ?? null, screens: s.screens ?? null, beside: s.needs !== undefined },
     });
   }
 
@@ -277,6 +279,8 @@ export class ChromeBar {
     }
     const page = s.mode === "page";
     const tabs = s.tabs > 0 ? String(s.tabs) : "";
+    // Of the tabs this bar is not about: how many need the person, and how many have something new.
+    const needs = s.needs > 0 ? `  ·  ${s.needs === 1 ? "one needs" : `${s.needs} need`} you` : "", news = !needs && s.news > 0;
     const tabsButton = h_flex()
       .id(`cp-tabs-${pane}`)
       .flex_none()
@@ -287,11 +291,13 @@ export class ChromeBar {
       .rounded(5)
       .text_color(s.mode === "tabs" ? t.foreground : t.muted)
       .when(s.mode === "tabs", (el) => el.bg(t.selected))
-      .hover((st) => st.bg(t.hover).text_color(t.foreground))
-      .tooltip(`Chrome’s tabs${tabs ? ` (${tabs})` : ""}  ·  Ctrl+T`)
+      .when(Boolean(needs), (el) => el.bg(t.blocked + "2b").text_color(t.blocked))
+      .hover((st) => st.bg(needs ? t.blocked + "45" : t.hover).text_color(needs ? t.blocked : t.foreground))
+      .tooltip(`Chrome’s tabs${tabs ? ` (${tabs})` : ""}${needs || (news ? "  ·  something new" : "")}  ·  Ctrl+T`)
       .on_click((_e, cx) => { cx.stop_propagation(); this.tabs(); })
       .child(svg(this.icon("tabs")).size(14).flex_none())
-      .when(Boolean(tabs), (el) => el.child(div().flex_none().text_size(11).child(tabs)));
+      .when(Boolean(tabs), (el) => el.child(div().flex_none().text_size(11).child(tabs)))
+      .when(news, (el) => el.child(div().size(6).flex_none().rounded(3).bg(t.accent)));
     // All the buttons on the left: the right end is where a header shows its own on hover.
     const row = h_flex().id(`cp-bar-${pane}`).flex_1().min_w(0).gap(2).items_center().text_size(12);
     row
@@ -315,6 +321,11 @@ export class ChromeBar {
     } else if (s.hidden) {
       row.child(this.says(t, `cp-says-${pane}`, "Chrome is not drawing this tab: it is behind another one.", t.muted, [
         this.answer(t, `cp-front-${pane}`, "Bring it forward", "front", true),
+      ]));
+    } else if (s.need && !s.screens) {
+      // An agent asks something of the person, or the page crashed. (Of several tabs, each says so in the pane.)
+      row.child(this.says(t, `cp-says-${pane}`, s.need.text, s.need.seen ? t.foreground : t.blocked, [
+        s.need.kind === "crash" ? this.answer(t, `cp-again-${pane}`, "Reload", "reload", true) : this.answer(t, `cp-done-${pane}`, "Done", "need-done", true),
       ]));
     } else if (s.notice) {
       row.child(this.says(t, `cp-says-${pane}`, s.notice, t.muted));

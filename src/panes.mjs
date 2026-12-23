@@ -12,6 +12,13 @@ import { stateDir } from './paths.mjs';
 
 const dirOf = (name) => path.join(stateDir(), name);
 
+/** What a bridge's command line has, to tell its pid from a number some other program got later. */
+export const BRIDGE = 'chrome-pane.mjs bridge';
+// A running viewer or holder touches its file this often. One touched within twice that and a
+// bit is its writer's still: there is no need to ask `ps` whose the pid is, which takes longer
+// than the rest of an agent's command.
+const BEAT = 5000, FRESH = 12000;
+
 /**
  * Is the process with that pid one of chrome-pane's? A pid stays in a file after its process
  * died (a kill, a power cut), and the system then gives the number to some other program.
@@ -25,6 +32,14 @@ export function ours(pid, word = 'chrome-pane') {
   if (r.error) return true; // no ps to ask: the pid is alive, which is all there is to know
   if (r.status !== 0 && /not permitted|denied|EPERM/i.test(r.stderr || '')) return true;
   return r.status === 0 && r.stdout.includes(word);
+}
+
+/** The same for a pane's file: its writer touched it a moment ago, or `ps` says. */
+function running(file, pid) {
+  try {
+    if (Date.now() - fs.statSync(file).mtimeMs < FRESH) { process.kill(pid, 0); return true; }
+  } catch (e) { return e?.code === 'EPERM'; } // alive, and not this caller's to see (a sandbox)
+  return ours(pid);
 }
 
 function writeJson(file, value) {
@@ -41,11 +56,19 @@ const readJson = (file) => { try { return JSON.parse(fs.readFileSync(file, 'utf8
  * the page is the answer to a form that was sent, so a reload would send the form again.
  */
 export function registerPane(targetId, where = {}, dialog = null, at = Date.now(), posted = false) {
-  writeJson(path.join(dirOf('panes'), `${process.pid}.json`), { pid: process.pid, targetId, at, ...where, dialog, ...(posted ? { posted: true } : {}) });
+  writeJson(paneFile(process.pid), { pid: process.pid, targetId, at, ...where, dialog, ...(posted ? { posted: true } : {}) });
 }
 
+/** Keeps saying that this process runs, for as long as it does. */
+export function keepBeating() {
+  setInterval(() => { const now = new Date(); try { fs.utimesSync(paneFile(process.pid), now, now); } catch {} }, BEAT).unref();
+}
+const paneFile = (pid) => path.join(dirOf('panes'), `${pid}.json`);
+/** Whether that viewer or holder is still there: it takes its file away when it goes. */
+export const isThere = (pid) => fs.existsSync(paneFile(pid)) && ours(pid);
+
 export function unregisterPane() {
-  try { fs.unlinkSync(path.join(dirOf('panes'), `${process.pid}.json`)); } catch {}
+  try { fs.unlinkSync(paneFile(process.pid)); } catch {}
   try { fs.unlinkSync(barFile(process.pid)); } catch {}
 }
 
@@ -71,7 +94,7 @@ export function listPanes({ all = false, session = null } = {}) {
     if (!name.endsWith('.json')) continue;
     const file = path.join(dirOf('panes'), name);
     const p = readJson(file);
-    if (!p || !ours(p.pid)) { try { fs.unlinkSync(file); } catch {} continue; }
+    if (!p || !running(file, p.pid)) { try { fs.unlinkSync(file); } catch {} continue; }
     if (session && p.session !== session) continue;
     if (p.targetId || all) panes.push(p);
   }
@@ -101,6 +124,57 @@ export function writeAsk(targetId, ask) {
   writeJson(file, { ...ask, at: Date.now() });
 }
 export const readAsk = (targetId) => readJson(path.join(notesDir(), `${safe(targetId)}.ask.json`));
+
+/**
+ * What a tab needs the person for, as an agent says it: { text, at }. A refused field says so by
+ * itself; what `chrome-pane ask` asked is `asked`, and `waits` is how long that command waits for
+ * the answer. It stays until the agent takes it back (null), the person says it is done (doneAt),
+ * or an hour went by.
+ */
+const needFile = (targetId) => path.join(notesDir(), `${safe(targetId)}.need.json`);
+export function writeNeed(targetId, text) {
+  if (text === null) { try { fs.unlinkSync(needFile(targetId)); return true; } catch { return false; } }
+  writeJson(needFile(targetId), { text, at: Date.now() });
+  return true;
+}
+/** What was asked last in that tab, be it done or old; null when it was taken back. */
+export const lastNeed = (targetId) => readJson(needFile(targetId));
+/** What is asked in that tab now, or null. */
+export function readNeed(targetId) {
+  const need = lastNeed(targetId);
+  return typeof need?.text === 'string' && !need.doneAt && Date.now() - Math.max(need.at, need.waits ?? 0) < 3600000 ? need : null;
+}
+/**
+ * Asks it, and says that a command waits `ms` for the answer. The same words asked again are the
+ * same request: one still open does not call the person anew, and one they did in the last ten
+ * minutes, while no command waited, is done (doneAt).
+ */
+export function askNeed(targetId, text, ms) {
+  const last = lastNeed(targetId), now = Date.now(), same = last?.text === text;
+  if (same && last.asked && now - last.doneAt < 600000) return last;
+  const need = { text, at: same && readNeed(targetId) ? last.at : now, asked: true, waits: now + ms };
+  writeJson(needFile(targetId), need);
+  return need;
+}
+/** The command that waited for it gave up; the request stays. */
+export function stopWaiting(targetId) {
+  const need = readNeed(targetId);
+  if (need) writeJson(needFile(targetId), { ...need, waits: 0 });
+}
+/** The person says it is done: told to the command that asked, now or when it asks again. */
+export function doneNeed(targetId) {
+  const need = readNeed(targetId);
+  if (need?.asked) writeJson(needFile(targetId), { ...need, waits: 0, doneAt: Date.now() });
+  else writeNeed(targetId, null);
+}
+
+/** Whether a file of the notes folder tells this viewer something: about itself, or about one of these tabs. */
+export function ownNote(name, targetIds, pid = process.pid) {
+  const [id, ...rest] = String(name).split('.'), kind = rest.slice(-2).join('.');
+  if (rest.at(-1) !== 'json') return false;
+  if (id === `pane-${pid}`) return kind !== 'bar.json';
+  return kind !== 'before.json' && targetIds.some((t) => t && safe(t) === id);
+}
 
 /**
  * What the controls a multiplexer draws for a pane (Herdr's pane header) ask its viewer to do:

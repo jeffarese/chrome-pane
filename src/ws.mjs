@@ -97,11 +97,13 @@ class ChunkReader {
 
 /**
  * Events: `open`, `message` (string | Buffer), `error` (Error), `close` ({ code, reason, wasClean }).
+ * `bytes`: a text message comes as a Buffer too, for a reader that only passes most of them on.
  */
 export class WsClient extends EventEmitter {
-  constructor(url) {
+  constructor(url, { bytes = false } = {}) {
     super();
     this.url = url;
+    this.bytes = bytes;
     this.state = 'connecting'; // connecting | open | closing | closed
     this.socket = null;
     this.req = null;
@@ -308,12 +310,12 @@ export class WsClient extends EventEmitter {
           const op = this.fragOpcode;
           this.fragOpcode = 0;
           this.fragChunks = [];
-          this.emit('message', op === 0x1 ? full.toString('utf8') : full);
+          this.emit('message', op === 0x1 && !this.bytes ? full.toString('utf8') : full);
         }
       } else if (opcode === 0x1 || opcode === 0x2) {
         if (this.fragOpcode) { this.#protocolError(1002, 'overlapping fragmented message'); return; }
         if (fin) {
-          this.emit('message', opcode === 0x1 ? payload.toString('utf8') : payload);
+          this.emit('message', opcode === 0x1 && !this.bytes ? payload.toString('utf8') : payload);
         } else {
           this.fragOpcode = opcode;
           this.fragChunks = [payload];

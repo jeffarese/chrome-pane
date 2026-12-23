@@ -2,12 +2,12 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { BRIDGE, probeSocket } from './bridge.mjs';
+import { probeSocket } from './bridge.mjs';
 import { connect } from './cdp.mjs';
 import { listExtHosts } from './ext-hub.mjs';
 import { EXTENSION_DIR, extensionId, extensionManifests } from './extension.mjs';
 import { hostOf } from './hosts.mjs';
-import { listPanes, ours } from './panes.mjs';
+import { BRIDGE, listPanes, ours } from './panes.mjs';
 import { chromeRunning, logPath, nativeHostScriptPath, pidPath, socketPath } from './paths.mjs';
 
 async function bridgeStatus(sock) {

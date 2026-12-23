@@ -50,6 +50,8 @@ echo "== an agent's commands"
 /usr/bin/python3 "$here/agent_test.py" "$root/bin/chrome-pane" "$tmp/profile" "$CHROME_PANE_STATE" 16x34 || status=1
 echo "== an agent's commands, pages at 80%"
 /usr/bin/python3 "$here/agent_test.py" "$root/bin/chrome-pane" "$tmp/zprofile" "$tmp/zstate" 16x34 0.8 || status=1
+echo "== several tabs in one pane, and the ones that need someone"
+/usr/bin/python3 "$here/split_test.py" "$root/bin/chrome-pane" "$tmp/profile" "$CHROME_PANE_STATE" 16x34 || status=1
 echo "== an agent's commands with no pane: a hidden tab"
 /usr/bin/python3 "$here/hidden_test.py" "$root/bin/chrome-pane" "$tmp/profile" "$tmp/hstate" || status=1
 exit $status

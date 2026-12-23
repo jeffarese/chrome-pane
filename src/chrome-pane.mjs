@@ -5,22 +5,21 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { runAgent, VERBS } from './agent.mjs';
-import { Holder } from './holder.mjs';
-import { BRIDGE, canConnect, probeSocket, runBridge } from './bridge.mjs';
-import { connect } from './cdp.mjs';
-import { runDoctor } from './doctor.mjs';
-import { runExtensionCommand } from './extension.mjs';
+import { canConnect, connect } from './cdp.mjs';
 import { hostOf } from './hosts.mjs';
-import { listPanes, ours, pushAct, readBar } from './panes.mjs';
+import { BRIDGE, listPanes, ours, pushAct, readBar } from './panes.mjs';
 import { logPath, pidPath, socketPath } from './paths.mjs';
+import { MOST } from './split.mjs';
 import { oneLine } from './util.mjs';
-import { Viewer } from './viewer.mjs';
+// The viewer, the holder and the bridge are loaded where they are run: an agent's command, which
+// starts anew each time, needs none of them.
 
 const HELP = `chrome-pane: your own Chrome, shown and driven in a terminal pane
 
 Usage:
-  chrome-pane [url]            show a Chrome tab: a new one at url, or pick one of the open tabs
-  chrome-pane view [url]       the same, always in this terminal
+  chrome-pane [url ...]        show a Chrome tab: a new one at url, or pick one of the open tabs
+                               (several addresses: a tab each, side by side, up to 6)
+  chrome-pane view [url ...]   the same, always in this terminal
   chrome-pane tabs [--json]    list Chrome's tabs
   chrome-pane status           is the bridge to Chrome running (exit 1 when it is not)
   chrome-pane stop             stop the bridge
@@ -34,11 +33,14 @@ Usage:
   chrome-pane bar              what the pane's bar says, as JSON: the page, whether it loads, what it asks
   chrome-pane bar <action>     one action of the bar, with no pane to click in: back, forward, reload,
                                stop, go <address>, tabs, page, front, popout, dialog-ok, dialog-cancel,
-                               resend-yes, resend-no (--in <terminal or pid>: of that pane)
+                               resend-yes, resend-no, next, zoom, focus <n>, leave, need-done
+                               (--in <terminal or pid>: of that pane)
   chrome-pane skill [install|remove]   print the agent skill; link it where Claude Code and Codex look
 
 For agents (they act on the tab the pane of their own tab shows, and answer in text):
   chrome-pane open <url>       go there (opens the pane if there is none); prints the page
+                               (--beside: in a tab of its own, beside those the pane shows)
+  chrome-pane tab [n|text]     the tabs the pane shows, or the one of them to act on from now on
   chrome-pane attach [query]   attach to an existing Chrome tab (by title/URL/id, or --active for the
                                frontmost tab); prints the page. Alias: open --tab <query>
   chrome-pane snapshot         the controls in view, each with a ref (--all, --in <ref>, --text, --urls)
@@ -53,7 +55,10 @@ For agents (they act on the tab the pane of their own tab shows, and answer in t
   chrome-pane batch            one action per line on its input
   chrome-pane shot             a picture of the view, into a file (--scale <n>, --png, --out <new file>)
   chrome-pane eval <js>, dialog accept|dismiss, done
-  chrome-pane close            quit the pane (the tab stays open in Chrome), or close the hidden tab
+  chrome-pane ask <text>       asks the person to do that in the tab (sign in, confirm), marks the tab
+                               in the pane, and waits until they have (--timeout <s>, 90 by default)
+  chrome-pane close            quit the pane (the tab stays open in Chrome), or close the hidden tab;
+                               of several tabs only the agent's own is taken out (--all: the pane)
   chrome-pane show             open the hidden tab in a pane, for the person to see and use
 
 With no pane, \`open\` opens one beside the agent in Herdr, Rex or Tern. With --hidden (or
@@ -69,11 +74,11 @@ In a terminal, the tab is shown there. Called by a program with no terminal (an 
 Herdr, Rex or Tern, or with --pane, it opens as a new pane beside the one it was called from.
 
 Options:
-  --tab <text>           show the open tab whose title or address has this text
+  --tab <text>           show the open tab whose title or address has this text (again for more)
   --pane                 open as a new pane of this tab of Herdr, Rex or Tern, even from a terminal
   --same-window          open new pane tabs in Chrome's main window instead of a dedicated pane window
   --mirror               keep the size the tab has in Chrome (default: fit it to the pane)
-  --no-front             never bring the tab to the front in Chrome (it is not drawn while behind)
+  --no-front             never bring the tab to the front in Chrome (one before 159 does not draw it behind)
   --bar                  keep the viewer's own bar, even where Herdr's pane header draws the controls
   --quality <q>          auto: half the pixels while the page moves, sharp once it rests (default);
                          sharp: every frame at full size; fast: never the sharp picture
@@ -92,6 +97,11 @@ Alt+←/→ back and forward, Ctrl+Q quit. Everything else, and the mouse, goes 
 (Ctrl+C copies there). The bar's buttons take clicks: back, forward, reload or stop, the address,
 the tabs.
 
+Several tabs at once: in the list (Ctrl+T), s shows a tab beside the others, or takes it out.
+Each has a line over it; a click in a tab gives it the keyboard, and Ctrl+N goes to the next.
+⤢ (or z in the list) shows one large, and all again; × takes one out (it stays open in Chrome).
+A tab that needs you is marked: an agent asks something, a question is open, the page crashed.
+
 No-prompt mode (recommended): chrome-pane extension install, then load extension/ in chrome://extensions.
 Or use Chrome's switch: chrome://inspect/#remote-debugging, then accept its prompt.`;
 
@@ -106,6 +116,7 @@ function parse(argv) {
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
     if (a === '-h') { o.help = true; continue; }
+    if (a === '--tab' && argv[i + 1] !== undefined) { (o.tab ??= []).push(argv[++i]); continue; }
     if (!a.startsWith('--')) { o._.push(a); continue; }
     const name = a.slice(2);
     if (flags.has(name)) o[name === 'same-window' ? 'sameWindow' : name] = true;
@@ -159,11 +170,11 @@ async function main() {
   const commands = new Set(['view', 'tabs', 'status', 'stop', 'bridge', 'herdr', 'skill', 'help', 'bar', 'hold', 'extension', 'doctor']);
   const cmd = commands.has(argv[0]) ? argv.shift() : null;
   if (cmd === 'skill') return skill(argv);
-  if (cmd === 'extension') return await runExtensionCommand(argv);
+  if (cmd === 'extension') return await (await import('./extension.mjs')).runExtensionCommand(argv);
   if (cmd === 'bar') {
     // The bar with no terminal to look at: what it says, or one of its actions, as a click on it
     // would. The controls a multiplexer draws for a pane (Herdr's pane header) work through this.
-    if (asksHelp(argv)) return console.log('chrome-pane bar [--in <the pane\'s terminal, or its viewer\'s pid>] [<action> [value]]\n  Without an action: what the bar says, as JSON. Actions: back, forward, reload, stop, go <address>, tabs, page,\n  front, popout, address, dialog-ok, dialog-cancel, resend-yes, resend-no, and for Chrome\'s other tabs (their ids:\n  chrome-pane tabs --json): show <id>, close-tab <id>, new [address].');
+    if (asksHelp(argv)) return console.log('chrome-pane bar [--in <the pane\'s terminal, or its viewer\'s pid>] [<action> [value]]\n  Without an action: what the bar says, as JSON. Actions: back, forward, reload, stop, go <address>, tabs, page,\n  front, popout, address, dialog-ok, dialog-cancel, resend-yes, resend-no, need-done; with several tabs in the pane\n  next, focus <n> (from 0), zoom, leave; and for Chrome\'s other tabs (their ids: chrome-pane tabs --json)\n  show <id>, beside <id>, close-tab <id>, new [address].');
     const rest = [];
     let id = null;
     for (let i = 0; i < argv.length; i++) {
@@ -189,10 +200,10 @@ async function main() {
   const o = parse(argv);
   if (o.help || cmd === 'help') return console.log(HELP);
 
-  if (cmd === 'doctor') return await runDoctor(o);
-  if (cmd === 'bridge') return runBridge(o);
+  if (cmd === 'doctor') return await (await import('./doctor.mjs')).runDoctor(o);
+  if (cmd === 'bridge') return (await import('./bridge.mjs')).runBridge(o);
   // An agent's hidden tab: started by `chrome-pane open` or `chrome-pane attach` when there is no pane to open.
-  if (cmd === 'hold') return new Holder({ url: o._[0], tab: o.tab, userDataDir: o.userDataDir, socket: o.socket, profile: o.profile, session: o.session, transport: o.transport }).run();
+  if (cmd === 'hold') return new (await import('./holder.mjs')).Holder({ url: o._[0], tab: o.tab?.[0], userDataDir: o.userDataDir, socket: o.socket, profile: o.profile, session: o.session, transport: o.transport }).run();
 
   if (cmd === 'status' || cmd === 'stop') {
     // The pid in the file is a bridge's only if that process is one: a file outlives its bridge
@@ -240,18 +251,17 @@ async function main() {
 
   if (o.quality && !['auto', 'sharp', 'fast'].includes(o.quality)) throw new Error('--quality is auto, sharp or fast');
   const view = {
-    url: o._[0], tab: o.tab, profile: o.profile, front: !o['no-front'], quality: o.quality, mirror: o.mirror,
+    urls: o._, tab: o.tab, profile: o.profile, front: !o['no-front'], quality: o.quality, mirror: o.mirror,
     scale: o.scale, fps: o.fps, rate: o.rate, parts: !o.whole, bar: o.bar, sameWindow: o.sameWindow,
     session: o.session, transport: o.transport, userDataDir: o.userDataDir, socket: o.socket,
   };
   // A lone word that is no address is a mistyped command, not something to search the web for.
-  if (cmd !== 'view' && view.url && !/[.:/\s]/.test(view.url) && view.url !== 'localhost') {
-    throw new Error(`unknown command ${view.url} (chrome-pane --help; to search for it: chrome-pane view ${view.url})`);
-  }
+  const typo = cmd === 'view' ? null : view.urls.find((u) => !/[.:/\s]/.test(u) && u !== 'localhost');
+  if (typo) throw new Error(`unknown command ${typo} (chrome-pane --help; to search for it: chrome-pane view ${typo})`);
+  if (view.urls.length + (view.tab?.length ?? 0) > MOST) throw new Error(`a pane shows ${MOST} tabs at most`);
   if (cmd !== 'view' && (o.pane || !process.stdin.isTTY || !process.stdout.isTTY)) {
-    const pass = [];
-    if (view.url) pass.push(view.url);
-    for (const [k, flag] of [['quality', '--quality'], ['tab', '--tab'], ['profile', '--profile'], ['scale', '--scale'], ['fps', '--fps'], ['rate', '--rate'], ['userDataDir', '--user-data-dir'], ['socket', '--socket'], ['session', '--session'], ['transport', '--transport']]) if (view[k] !== undefined) pass.push(flag, String(view[k]));
+    const pass = [...view.urls, ...(view.tab ?? []).flatMap((t) => ['--tab', t])];
+    for (const [k, flag] of [['quality', '--quality'], ['profile', '--profile'], ['scale', '--scale'], ['fps', '--fps'], ['rate', '--rate'], ['userDataDir', '--user-data-dir'], ['socket', '--socket'], ['session', '--session'], ['transport', '--transport']]) if (view[k] !== undefined) pass.push(flag, String(view[k]));
     if (view.mirror) pass.push('--mirror');
     if (view.sameWindow) pass.push('--same-window');
     if (!view.parts) pass.push('--whole');
@@ -263,7 +273,7 @@ async function main() {
     const { terminal } = host.open(pass, process.env, { focus: Boolean(o.pane && process.stdin.isTTY) });
     return console.log(`Chrome opened as a pane of this ${host.name} tab (${terminal}).`);
   }
-  await new Viewer(view).run();
+  await new (await import('./viewer.mjs')).Viewer(view).run();
 }
 
 main().catch((e) => { console.error(`chrome-pane: ${e.message}`); process.exit(1); });

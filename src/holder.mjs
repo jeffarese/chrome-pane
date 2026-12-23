@@ -18,7 +18,7 @@ import fs from 'node:fs';
 import { connect } from './cdp.mjs';
 import { chromeProfile } from './paths.mjs';
 import { hostOf } from './hosts.mjs';
-import { listPanes, notesDir, readAsk, readNote, registerPane, unregisterPane, writeAsk } from './panes.mjs';
+import { keepBeating, listPanes, notesDir, ownNote, readAsk, readNote, registerPane, unregisterPane, writeAsk } from './panes.mjs';
 import { normalizeUrl } from './util.mjs';
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -57,9 +57,10 @@ export class Holder {
     for (const sig of ['SIGINT', 'SIGTERM', 'SIGHUP']) process.on(sig, () => this.quit({ closeTabs: true }));
     process.on('exit', () => unregisterPane());
     this.announce();
+    keepBeating();
     try {
       fs.mkdirSync(notesDir(), { recursive: true, mode: 0o700 });
-      fs.watch(notesDir(), () => this.readAsk()).unref?.();
+      fs.watch(notesDir(), (_, name) => { if (!name || ownNote(name, [this.tab?.targetId])) this.readAsk(); }).unref?.();
     } catch {}
     try { this.cdp = await connect(this.opts); } catch (e) {
       this.lost = e.message;
@@ -232,7 +233,7 @@ export class Holder {
     const tab = this.tab;
     if (tab) {
       // A pane shows the tab: the person has it now, and it is theirs to close.
-      if (listPanes().some((p) => !p.hidden && p.targetId === tab.targetId)) return this.quit();
+      if (listPanes().some((p) => !p.hidden && (p.targetId === tab.targetId || p.tabs?.some((t) => t.id === tab.targetId)))) return this.quit();
       const note = readNote(tab.targetId);
       if (note?.at > this.usedAt) this.usedAt = note.at;
     }
