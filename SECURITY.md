@@ -24,7 +24,8 @@ that connection can read and drive every tab: treat it like your browser's sessi
   it could read Chrome's cookies from disk. The socket is not a boundary against your own
   account.
 - **The limits on agents are guidance, not a sandbox.** The agent commands take only http and
-  https addresses and act only on the tab a pane shows, or the hidden tab one opened. `fill`, `type` and `press` refuse
+  https addresses (and a few kinds of local file) and act only on the tabs the pane beside them shows, or the hidden tab one opened:
+  a tab you put in an agent's pane is one it can read and use. `fill`, `type` and `press` refuse
   password, one-time-code and card fields, and a field inside another site's frame; a
   snapshot prints `[filled]` for such a field's value. `shot` writes only a new `.jpg` or
   `.png` file, never over one. That stops a well-behaved agent from wandering and blunts

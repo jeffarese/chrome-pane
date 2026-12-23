@@ -8,10 +8,13 @@ import zlib from 'node:zlib';
 
 const SIGNATURE = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
 
+/** The bytes before a row's pixels here: they begin on a whole word, to be worked on four bytes at a time. */
+const LEAD = 4;
+
 /**
- * A PNG as rows of pixels: { w, h, bpp, color, stride, data }, each row `stride` bytes, the
- * first of them unused. null for a kind of PNG this does not read (Chrome's are 8-bit RGB or
- * RGBA, not interlaced).
+ * A PNG as rows of pixels: { w, h, bpp, color, stride, lead, data }, each row `stride` bytes,
+ * the first `lead` of them unused. null for a kind of PNG this does not read (Chrome's are
+ * 8-bit RGB or RGBA, not interlaced).
  */
 export function decodePng(input) {
   const buf = typeof input === 'string' ? Buffer.from(input, 'base64') : input;
@@ -29,16 +32,24 @@ export function decodePng(input) {
   const w = ihdr.readUInt32BE(0), h = ihdr.readUInt32BE(4), color = ihdr[9];
   const bpp = color === 6 ? 4 : color === 2 ? 3 : 0;
   if (!bpp || !w || !h) return null;
-  const stride = 1 + w * bpp;
-  let d;
-  try { d = zlib.inflateSync(idat.length === 1 ? idat[0] : Buffer.concat(idat)); } catch { return null; }
-  if (d.length < stride * h) return null;
+  const bytes = w * bpp, stored = 1 + bytes, stride = LEAD + ((bytes + 3) & ~3);
+  let s;
+  // One piece of the size it comes to, not many to be joined.
+  try { s = zlib.inflateSync(idat.length === 1 ? idat[0] : Buffer.concat(idat), { chunkSize: Math.max(1024, stored * h + 64) }); } catch { return null; }
+  if (s.length < stored * h) return null;
+  const words = new Uint32Array((stride * h) / 4), d = Buffer.from(words.buffer), across = stride / 4;
   // Each row is stored as its difference from its neighbours, in one of five ways.
   for (let y = 0; y < h; y++) {
-    const row = y * stride, filter = d[row], from = row + 1, to = row + stride;
-    d[row] = 0;
+    const row = y * stride, filter = s[y * stored], from = row + LEAD, to = from + bytes;
+    s.copy(d, from, y * stored + 1, (y + 1) * stored);
     if (filter === 0) continue;
-    if (filter === 2) { if (y) for (let i = from; i < to; i++) d[i] += d[i - stride]; }
+    if (filter === 2) {
+      // The one Chrome's frames use, on every row: four bytes added at once, none carrying into the next.
+      if (y) for (let i = row / 4 + 1, end = i + across - 1; i < end; i++) {
+        const a = words[i], b = words[i - across];
+        words[i] = ((a & 0x7f7f7f7f) + (b & 0x7f7f7f7f)) ^ ((a ^ b) & 0x80808080);
+      }
+    }
     else if (filter === 1) { for (let i = from + bpp; i < to; i++) d[i] += d[i - bpp]; }
     else if (filter === 3) {
       for (let i = from; i < to; i++) d[i] += ((i - from >= bpp ? d[i - bpp] : 0) + (y ? d[i - stride] : 0)) >> 1;
@@ -50,7 +61,7 @@ export function decodePng(input) {
       }
     } else return null;
   }
-  return { w, h, bpp, color, stride, data: d };
+  return { w, h, bpp, color, stride, lead: LEAD, data: d };
 }
 
 // zlib.crc32 came with Node 22.2: the same sum by hand for the two releases before it.
@@ -76,7 +87,7 @@ function chunk(type, data) {
 export function encodePng(img, x, y, w, h) {
   const stride = 1 + w * img.bpp, rows = Buffer.alloc(stride * h);
   for (let r = 0; r < h; r++) {
-    const from = (y + r) * img.stride + 1 + x * img.bpp;
+    const from = (y + r) * img.stride + img.lead + x * img.bpp;
     img.data.copy(rows, r * stride + 1, from, from + w * img.bpp);
   }
   const ihdr = Buffer.alloc(13);
@@ -91,7 +102,7 @@ export function encodePng(img, x, y, w, h) {
  * as wide as what changed in them. `share` is the part of the picture they cover.
  */
 export function changedCells(a, b, cw, ch) {
-  if (a.w !== b.w || a.h !== b.h || a.bpp !== b.bpp) return null;
+  if (a.w !== b.w || a.h !== b.h || a.bpp !== b.bpp || a.stride !== b.stride) return null;
   const cols = Math.ceil(a.w / cw), rows = Math.ceil(a.h / ch), cell = cw * a.bpp;
   const rects = [];
   let open = null, area = 0;
@@ -102,8 +113,8 @@ export function changedCells(a, b, cw, ch) {
       if (a.data.compare(b.data, row, row + a.stride, row, row + a.stride) === 0) continue;
       // Narrow in from both sides to the cells that differ in this row.
       let lo = 0, hi = cols;
-      while (lo < hi) { const s = row + 1 + lo * cell, e = Math.min(row + a.stride, s + cell); if (a.data.compare(b.data, s, e, s, e) !== 0) break; lo++; }
-      while (hi > lo) { const s = row + 1 + (hi - 1) * cell, e = Math.min(row + a.stride, s + cell); if (a.data.compare(b.data, s, e, s, e) !== 0) break; hi--; }
+      while (lo < hi) { const s = row + a.lead + lo * cell, e = Math.min(row + a.stride, s + cell); if (a.data.compare(b.data, s, e, s, e) !== 0) break; lo++; }
+      while (hi > lo) { const s = row + a.lead + (hi - 1) * cell, e = Math.min(row + a.stride, s + cell); if (a.data.compare(b.data, s, e, s, e) !== 0) break; hi--; }
       if (lo < c0) c0 = lo;
       if (hi > c1) c1 = hi;
     }

@@ -2,6 +2,26 @@
 
 ## Unreleased
 
+- Several tabs in one pane: `s` in the list of tabs (Ctrl+T), `chrome-pane a.com b.com` or
+  `--tab` more than once shows up to six of Chrome's tabs together, each live, with a line over
+  each. A click gives a tab the keyboard, Ctrl+N the next one; `⤢` shows one alone and all again,
+  `×` takes one out. An agent gets a tab of its own with `open --beside <url>`, and `tab` lists
+  the pane's tabs or picks the one it acts on. `close` takes only its tab out; `close --all`
+  closes the pane. An agent whose tab you took out is told so, and acts on no other.
+- A tab that needs you is marked, with what for: an agent asks something, the page stopped at a
+  question, or it crashed (which left its last picture standing, with no word of it).
+  `chrome-pane ask "Sign in, then press Done"` is new: it marks the tab and the terminal, and
+  waits until you have. A refused password, code or card field asks by itself. A dot marks a tab
+  whose title counts something new. The list and the tabs button show both, for tabs the pane
+  does not show too, and so do Herdr's header and list (run `chrome-pane herdr` again).
+- After Chrome restarts, the pane connects again by itself to all the tabs it had, in their order,
+  and each agent has its own tab again. Say no to Chrome's prompt, and it asks no more until you
+  press Enter.
+- Less work: big replies go through the bridge without being parsed, changed pictures are found
+  and packed several times faster, and nothing is drawn while no screen shows the pane. On a
+  page with a 3,000-row table an agent's `find` and `snapshot` take about a third of the time.
+  A client that stops reading no longer fills the bridge's memory.
+
 - **No repeated “Allow remote debugging?” prompts & multi-profile Chrome Extension.**
   `chrome-pane extension install` installs a local Native Messaging host and pairs with the MV3
   extension in `extension/` (complete with icons, toolbar badge, and popup UI to name profiles,

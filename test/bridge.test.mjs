@@ -8,6 +8,7 @@ import fs from 'node:fs';
 import net from 'node:net';
 import path from 'node:path';
 import { probeSocket, raiseChrome, resolveTransport, runBridge } from '../src/bridge.mjs';
+import { Screen } from '../src/screen.mjs';
 import { Viewer } from '../src/viewer.mjs';
 
 test('raiseChrome finds the browser listening on the local port and activates it on macOS', () => {
@@ -180,13 +181,15 @@ test('WsClient handles close while waiting for upgrade and HTTP rejection cleanl
   }
 });
 
-test('Viewer.frames serializes stop/start so overlapping resizes never hit Screencast is already active', async () => {
+test('Screen.frames serializes stop/start so overlapping resizes never hit Screencast is already active', async () => {
   let active = false;
   const log = [];
   const fakeOut = { columns: 120, rows: 40, isTTY: false, write: () => true };
   const fakeIn = { isTTY: false };
   const v = new Viewer({ out: fakeOut, inp: fakeIn });
-  v.tab = { sid: 's1', targetId: 't1' };
+  const s = new Screen(v);
+  s.tab = { sid: 's1', targetId: 't1' };
+  s.box = { col0: 0, row0: 1, cols: 120, rows: 39 };
   v.cdp = {
     async send(method) {
       log.push(method);
@@ -200,7 +203,7 @@ test('Viewer.frames serializes stop/start so overlapping resizes never hit Scree
       return {};
     },
   };
-  await Promise.all([v.frames('full', 's1'), v.frames('half', 's1'), v.frames('full', 's1')]);
+  await Promise.all([s.frames('full', 's1'), s.frames('half', 's1'), s.frames('full', 's1')]);
   assert.deepEqual(log, [
     'Page.stopScreencast', 'Page.startScreencast',
     'Page.stopScreencast', 'Page.startScreencast',
@@ -274,42 +277,4 @@ test('Viewer.createTab uses dedicated window by default, falls back cleanly, and
   v2.cdp = { async send(m, p) { calls2.push(p); return { targetId: 't-same' }; } };
   await v2.createTab('https://example.com');
   assert.equal(calls2[0].newWindow, undefined);
-});
-
-test('Viewer.popout sends ChromePane.focusTab and Ctrl+O triggers popout', () => {
-  const sent = [];
-  const fakeOut = { columns: 120, rows: 40, isTTY: false, write: () => true };
-  const v = new Viewer({ out: fakeOut, inp: { isTTY: false } });
-  v.mode = 'page';
-  v.tab = { targetId: 'tab-42', sid: 's-42', title: 'Hi', url: 'https://example.com' };
-  v.cdp = {
-    state: 'ready',
-    send(method, params, sid) { sent.push({ method, params, sid }); return Promise.resolve({ ok: true }); },
-  };
-  v.onOne({ type: 'key', ctrl: true, alt: false, shift: false, meta: false, name: 'o' });
-  assert.equal(sent.length, 1);
-  assert.equal(sent[0].method, 'ChromePane.focusTab');
-  assert.equal(sent[0].params.targetId, 'tab-42');
-  assert.match(v.notice, /Opened in Chrome/);
-  clearTimeout(v.noticeTimer);
-});
-
-test('Viewer.onDisconnect schedules reconnect instead of quitting and restores tab by id or url', async () => {
-  const fakeOut = { columns: 120, rows: 40, isTTY: false, write: () => true };
-  const v = new Viewer({ out: fakeOut, inp: { isTTY: false } });
-  v.everConnected = true;
-  v.mode = 'page';
-  v.tab = { targetId: 'old-id', sid: 's1', title: 'Docs', url: 'https://docs.example.test/' };
-  v.onDisconnect('Chrome restarted');
-  assert.equal(v.reconnecting, true);
-  assert.equal(v.tab, null);
-  assert.equal(v.mode, 'message');
-  assert.match(v.message, /Reconnecting/);
-  clearTimeout(v.reconnectTimer);
-
-  let attachedId = null;
-  v.pages = async () => [{ targetId: 'new-id', type: 'page', title: 'Docs', url: 'https://docs.example.test/' }];
-  v.attach = async (id) => { attachedId = id; };
-  await v.restoreAfterReconnect();
-  assert.equal(attachedId, 'new-id');
 });

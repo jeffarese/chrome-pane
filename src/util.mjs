@@ -4,6 +4,25 @@ import os from 'node:os';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 
+/**
+ * Takes the bytes of a stream as they come and hands over each line once, whole (a Buffer,
+ * without its newline). A line may be megabytes (a page's accessibility tree, a picture) that
+ * come in a thousand pieces: only the new piece is searched, and the pieces are joined once.
+ */
+export function lineReader(onLine) {
+  let held = [];
+  return (chunk) => {
+    let from = 0;
+    for (let nl; (nl = chunk.indexOf(10, from)) >= 0; from = nl + 1) {
+      const last = chunk.subarray(from, nl);
+      const line = held.length ? Buffer.concat([...held, last]) : last;
+      held = [];
+      if (line.length) onLine(line);
+    }
+    if (from < chunk.length) held.push(from ? chunk.subarray(from) : chunk);
+  };
+}
+
 /** What someone typed in the address bar, as a URL. */
 export function normalizeUrl(input) {
   const s = input.trim();

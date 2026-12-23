@@ -7,9 +7,9 @@ import { decodePng, encodePng } from '../src/png.mjs';
 export function logoOnly(png) {
   const img = decodePng(png);
   if (!img || img.bpp !== 4 || img.w !== img.h) return null;
-  const { w, stride, data } = img;
+  const { w, stride, lead, data } = img;
   const c = (w - 1) / 2;
-  const at = (x, y) => y * stride + 1 + x * 4;
+  const at = (x, y) => y * stride + lead + x * 4;
   // The logo's edge: along the middle row, the first solid pixel with color (the tile is white
   // or grey).
   const row = Math.floor(w / 2);

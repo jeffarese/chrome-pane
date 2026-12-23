@@ -47,6 +47,9 @@ and you watch it happen.
   while it does it, and your mouse and keys work at all times.
 - **See what the agent built.** It opens `localhost:3000` beside itself and clicks through the
   flow it just changed. You watch the page instead of reading a report about it.
+- **Keep an eye on several pages.** The ticket, the pull request and the build in one pane, side
+  by side, each live. A tab that needs you is marked: an agent that asks you to sign in, a page
+  that stopped at a question or crashed ([how](#several-tabs-at-once)).
 - **Give an agent a page to read.** `read`, `find` and `read --table` hand over a page's text, a
   match or a table for a few hundred tokens: the docs behind your company's sign-in, a
   dashboard, a list of orders.
@@ -265,6 +268,7 @@ chrome-pane                      # pick one of Chrome's open tabs
 chrome-pane example.com          # a new tab at that address (in a dedicated Chrome window)
 chrome-pane --profile Work linear.app  # open in a specific connected Chrome profile
 chrome-pane --tab github         # the open tab whose title or address has "github"
+chrome-pane --tab jira --tab ci  # two of them, side by side (addresses work too: up to 6)
 chrome-pane tabs                 # list the tabs (across all connected profiles)
 chrome-pane doctor               # diagnose setup, transport, profiles and panes
 ```
@@ -278,6 +282,7 @@ chrome-pane doctor               # diagnose setup, transport, profiles and panes
 | --- | --- |
 | **Ctrl+T** | The list of Chrome's tabs: show another, open a new one, close one (it asks first) |
 | **Ctrl+L** | Type an address, or words to search for |
+| **Ctrl+N** | With several tabs in the pane: the keyboard goes to the next one |
 | **Ctrl+R** | Reload. On the answer to a form you sent (a payment, an order) it asks first: a reload sends the form again |
 | **Ctrl+O** | Pop out to real Chrome (focuses that tab and window for native menus, file pickers or autofill) |
 | **Alt+←**, **Alt+→** | Back, forward. In a field you are typing in, they move by a word instead |
@@ -301,10 +306,35 @@ The row above the page is the browser's toolbar, in your terminal's own colours:
   and `↻` is `✕` (stop) while the page loads. The mouse over one says what it does.
 - The address is a field: a click or Ctrl+L selects it, as in a browser, so typing replaces it
   and an arrow edits it. Enter goes, Esc leaves it. Words that are no address are searched for.
-- `3 tabs` opens the list of Chrome's tabs.
+- `3 tabs` opens the list of Chrome's tabs. It has a `!` when a tab the pane does not show needs
+  you, and a `•` when one has something new.
 - What the page asks takes clicks too: a dialog has `OK` and `Cancel`, a reload that would send
   a form again `Send it again` and `Leave it`.
 - A narrow pane keeps the buttons and the address, and drops the key hints first.
+
+### Several tabs at once
+
+A pane shows up to six of Chrome's tabs together, side by side in a wide pane and one over the
+other in a tall one, each drawn as it changes.
+
+- In the list (Ctrl+T), `s` puts a tab beside the ones shown, or takes it out again. In the list
+  Herdr draws it is the button on a tab's row, or Ctrl+S.
+- Each tab has a line over it with its number and title. A click in a tab gives it the keyboard,
+  and Ctrl+N moves on to the next. The bar and its buttons are about that one.
+- `⤢` on a tab's line (or `z` in the list) shows it alone, with the lines of the others still
+  above it, and shows them all again. `×` takes the tab out of the pane; it stays open in Chrome.
+
+**A tab that needs you is marked**, in amber, until you turn to it:
+
+| | |
+| --- | --- |
+| An agent asks you for something (`chrome-pane ask`), or came to a password, code or card field | What it asks, with `Done` for when you have done it. The terminal is marked too: Herdr lists the pane as blocked. |
+| The page stopped at a question | The question, with its buttons. The terminal is marked when nobody has answered for a few seconds. |
+| The page crashed | `Reload`. |
+
+A `•` is less than that: the title counts something new, as mail and chat do ("(3) Inbox").
+Tabs the pane does not show are looked at every few seconds, and marked in the list and on the
+tabs button.
 
 ### Without the pane
 
@@ -321,13 +351,15 @@ chrome-pane bar --in t4c2 back        # the pane of another terminal, or of a vi
 { "terminal": "t4c2", "v": 1, "pid": 4242, "native": false, "own": false, "focus": 0, "pick": 0,
   "tab": "1CEDB4…", "mode": "page", "url": "https://example.com/", "title": "Example Domain",
   "loading": false, "back": true, "fwd": false, "tabs": 3, "agent": null, "dialog": null,
-  "resend": false, "hidden": false, "notice": null }
+  "resend": false, "hidden": false, "notice": null, "need": null, "needs": 0, "news": 0 }
 ```
 
 The actions are those of the bar: `back`, `forward`, `reload`, `stop`, `go <address>`, `tabs`,
 `page`, `front`, `popout`, `address`, and the answers `dialog-ok`, `dialog-cancel`, `resend-yes` and
-`resend-no`. Three more are for Chrome's other tabs, by the ids `chrome-pane tabs --json`
-gives: `show <id>` shows that tab in the pane, `close-tab <id>` closes it in Chrome, and
+`resend-no`. With several tabs in the pane (`screens` lists them), `next`, `focus <n>`, `zoom` and
+`leave` do what their lines do, and `need-done` is the `Done` of what an agent asked. Four more are
+for Chrome's other tabs, by the ids `chrome-pane tabs --json` gives: `show <id>` shows that tab in
+the pane, `beside <id>` shows it with the others, `close-tab <id>` closes it in Chrome, and
 `new [address]` opens one. The viewer does an action as soon as it is asked; one it has not taken within 15
 seconds is dropped, not done late. These are the person's controls. An agent has
 [its own commands](#for-agents), which also say what the page did.
@@ -416,7 +448,9 @@ filled e12 "Email"
 | Command | What it prints |
 | --- | --- |
 | `open <url>`, `back`, `forward`, `reload` | The page it lands on. `open` also takes `--profile <name>`, `--hidden`, `--session <name>`, or the path of a PDF, picture, HTML or text file of this computer. `reload` is refused on the answer to a sent form, which it would send again, unless it is `reload --resend`. |
-| `attach [query]` | Attaches to an existing open Chrome tab (by title/URL/id, `--active` for the frontmost tab, and optional `--profile <name>`) and prints the page. Alias: `open --tab <query>`. `close` detaches without closing your tab. |
+| `attach [query]` | Attaches to an existing open Chrome tab (by title/URL/id, `--active` for the frontmost tab, and optional `--profile <name>`) and prints the page (`--beside`: beside those the pane shows). Alias: `open --tab <query>`. `close` detaches without closing your tab. |
+| `open --beside <url>` | The page, in a tab of its own beside those the pane shows. From then on it is this agent's tab: two agents in one Herdr, Rex or Tern tab can each have theirs. |
+| `tab [n\|text]` | The tabs the pane shows, and which one is the agent's; with a number or a part of a title, the one to act on from now on. |
 | `snapshot` | The controls in view under their sections and headings, each with a ref. `--all` the whole page, `--in <ref>` one part, `--text` with the text, `--urls` with the links' addresses. |
 | `find <text>` | The elements that have it, and whether each is in view, above or below. A cell of a table comes with its row, a named section with the controls in it, and look-alikes with what each is under. |
 | `read [ref\|css]` | The main text, or one part's. `--table` a table as rows. |
@@ -426,12 +460,16 @@ filled e12 "Email"
 | `shot` | The path of a picture of the view, and what it costs to look at. `--out <new .jpg file>` puts it elsewhere. |
 | `dialog accept\|dismiss` | Answers the page's alert or question, and prints what the page did with the answer: the outcome of the action that made it ask. |
 | `eval <js>` | The value. Not among the commands the skill lets an agent run unasked. |
+| `ask <text>` | What the page shows once you have done it. The pane marks the tab and says what is asked ("Sign in, then press Done"), and the command waits until you press `Done`: 90 seconds, or `--timeout <s>`. Pressed later, it is told to the same command run again. |
 | `done` | Nothing: the pane's bar stops saying an agent is at work. |
-| `close` | That the pane closed: its viewer quits, as with Ctrl+Q, and the tab stays open in Chrome. A hidden tab is closed. With no pane here, it says so and succeeds. |
+| `close` | That the pane closed: its viewer quits, as with Ctrl+Q, and the tab stays open in Chrome. Of several tabs, only the one the agent opened or picked is taken out, never one of yours (`--all` closes the pane). A hidden tab is closed. With no pane here, it says so and succeeds. |
 | `show` | A hidden tab, opened in a pane beside the agent for you to see and use; with no multiplexer, the command you run to see it. |
 
-An agent's command acts on the tab shown by the pane of the Herdr, Rex or Tern tab it runs in.
-While it does, the pane's bar says what it is doing.
+An agent's command acts on the tab shown by the pane of the Herdr, Rex or Tern tab it runs in;
+of several, on the one it opened or picked, whichever has your keyboard. While it does, the bar
+says what it is doing (or, with several tabs, the line over that tab). A tab an agent opens
+beside yours never takes the keyboard from you. If you take its tab out of the pane, or close it,
+its next command says so and does nothing: it does not go on in one of yours.
 
 A ref is a letter and Chrome's own number for the element: it stays good for as long as the
 element lives, and the letter changes with every page loaded, so a ref from an earlier page is
@@ -513,6 +551,8 @@ has taken, and again when a picture went missing.
   megabytes for a screen that is behind and then drops them, so a picture bigger than that
   is not sent whole to a screen on another computer: the page stays at half size there. A
   terminal that answers nothing gets 3 MB a second (`--rate <MB a second>`).
+- **Nothing while nobody looks.** When no screen shows the pane any more (another tab of Herdr is
+  in front), the viewer stops taking pictures, and Chrome stops making them, until one does.
 - **A picture that went missing is sent again.** Herdr sends a screen the pane's text without
   its pictures when the screen connects, comes back, or fell behind. Every few seconds the
   viewer asks the screens whether they still have the page's picture, and sends the page
@@ -552,10 +592,12 @@ with. In short:
 - **Bridge** (`src/bridge.mjs`). Connects via `ExtHub` when the extension is running (zero
   prompts), or falls back to Chrome's `DevToolsActivePort` WebSocket. Shares the connection over
   `~/.local/state/chrome-pane/bridge.sock` (your user only), detaching sessions when viewers go.
-  Viewers auto-reconnect if Chrome restarts.
 - **Viewer** (`src/viewer.mjs`). Asks Chrome for a screencast of the tab, sized to the pane, and
   draws each frame with the kitty graphics protocol. Mouse reports and keys from the terminal
-  become DevTools input events. It reports itself as `chrome` (OSC 7501) with the page's title,
+  become DevTools input events. Each tab it shows is a `Screen` (`src/screen.mjs`); they share one
+  `Link` to the terminal (`src/link.mjs`), which takes their pictures in turn, at the pace the
+  screens take them. When the connection to Chrome ends, the pane stays and connects again to the
+  same tabs (after a "no" to Chrome's prompt, only once you press Enter). It reports itself as `chrome` (OSC 7501) with the page's title,
   which is what lists it with the agents in Herdr and what Rex shows as the pane's program.
 - **Pane** (`src/hosts.mjs`). One small adapter for each multiplexer: how to tell a terminal is
   inside it, how to open the viewer beside the caller, and which panes share the caller's tab.
@@ -578,10 +620,13 @@ with. In short:
 
 - **It is the real tab.** While a viewer shows it, the page has the pane's size, in Chrome too
   (`--mirror` keeps Chrome's size and scales the picture instead).
-- **Chrome draws only the tab in front** of a window it can see. New pane tabs open in a
+- **Chrome before 159 draws only the tab in front** of a window it can see. New pane tabs open in a
   dedicated unfocused Chrome window by default (`--same-window` opts out), so switching tabs in
   your main Chrome window does not pause the pane. If a tab is still behind another in its own
-  window, the viewer pauses and a click or key brings it forward (`--no-front` never does).
+  window, the viewer pauses and a click or key brings it forward (`--no-front` never does); there,
+  several tabs of one Chrome window take turns. From 159 on, tabs behind others are drawn too.
+- **Beside others, a page is laid out at least 560 pixels wide**, and drawn smaller when its part
+  of the pane is narrower than that. Six tabs in a small pane are to keep an eye on, not to read.
 - Chrome may show that it is being debugged while the bridge is connected.
 - **A hidden tab is a background tab**, and Chrome slows those down: their timers run once a
   second at most, and more rarely after a few minutes. A page gets there, later: an action may
@@ -598,7 +643,7 @@ with. In short:
 - In Rex, a click on a pane that does not have the keyboard gives it the keyboard: the page gets
   the next one.
 - Cmd shortcuts belong to the terminal app; Ctrl+Q, Ctrl+T, Ctrl+L, Ctrl+R and Ctrl+O belong to the
-  viewer. No sound, and video is a slideshow.
+  viewer (and Ctrl+N with several tabs in the pane). No sound, and video is a slideshow.
 - An agent's `snapshot` lists what the page marks as a control. Something clickable that is only
   a styled `<div>` is not in it: `find <text>` gives its ref.
 

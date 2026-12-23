@@ -6,6 +6,7 @@
 //
 //   inside(env)              is this process in one of its terminals
 //   where(env)               what a viewer there says of itself: { host, terminal, … }
+//   self(env)                the id of the terminal this runs in: whose command it is
 //   panes(list, env)         of the running viewers, those of the tab this runs in
 //   starting(env)            null, or how to tell a pane of this tab that has not said anything yet
 //   open(viewArgs, env, o)   the viewer as a new pane beside this terminal: { terminal, match },
@@ -13,6 +14,8 @@
 //   publish(text, env)       optional: tells the multiplexer what the viewer's bar would say, for
 //                            controls it draws itself; resolves once it is told
 //   mine(env)                optional: is the terminal the environment names the one this draws in
+//   answers                  its windows say when they have drawn a picture, so that a pane that
+//                            hears nothing knows nobody looks at it
 //
 // Anywhere else chrome-pane is a program for the terminal it is run in, and an agent's
 // commands act on the pane used last.
@@ -89,8 +92,9 @@ function herdrPids(here, terminal, env) {
 }
 
 const herdr = {
-  id: 'herdr', name: 'Herdr', term: 'ghostty',
+  id: 'herdr', name: 'Herdr', term: 'ghostty', answers: true,
   inside: (env) => Boolean(env.HC_TERMINAL_ID),
+  self: (env) => env.HC_TERMINAL_ID,
   where(env) {
     // A pane that could not find out where it is still says which terminal it is.
     try { return { host: 'herdr', ...whereAmI(env) }; } catch { return { host: 'herdr', terminal: env.HC_TERMINAL_ID }; }
@@ -161,6 +165,7 @@ function rexTab(env) {
 const rex = {
   id: 'rex', name: 'Rex', term: 'rex',
   inside: (env) => Boolean(env.REX_BLOCK),
+  self: (env) => env.REX_BLOCK,
   where: (env) => ({ host: 'rex', terminal: env.REX_BLOCK }),
   panes(list, env) {
     const ids = rexTab(env);
@@ -199,6 +204,7 @@ function ternTab(env) {
 const tern = {
   id: 'tern', name: 'Tern', term: 'tern',
   inside: (env) => Boolean(env.TERN_PANE),
+  self: (env) => String(env.TERN_PANE),
   where: (env) => ({ host: 'tern', terminal: String(env.TERN_PANE) }),
   panes(list, env) {
     const ids = ternTab(env);

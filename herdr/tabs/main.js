@@ -2,10 +2,11 @@
 // type to find one, ↑/↓ and Enter to show it in the pane, × (or Ctrl+D, twice) to close it in
 // Chrome, and what you typed opens in a new tab when no tab is meant.
 //
-// Opened by chrome-bar.js with props { cli, on, terminal, tab }: the viewer's own program and the
-// computer it runs on, the pane's terminal there, and the tab the pane shows. The list is
-// chrome-pane's (`tabs --json`), and what is picked goes to the pane's viewer
-// (`bar --in <terminal> show|close-tab|new`).
+// Opened by chrome-bar.js with props { cli, on, terminal, tab, screens, beside }: the viewer's own
+// program and the computer it runs on, the pane's terminal there, the tab the pane shows, all of
+// them when it shows several ([{ id, here, needs }]), and whether it can show one beside others
+// (Ctrl+S). The list is chrome-pane's (`tabs --json`), and what is picked goes to the pane's
+// viewer (`bar --in <terminal> show|beside|leave|close-tab|new`).
 
 import { View, div, svg } from "gpui-kit";
 import { v_flex, h_flex, InputState, Input, ScrollHandle } from "gpui-base";
@@ -104,6 +105,22 @@ export default class ChromeTabs extends View {
     else this.send("new", row.kind === "open" ? row.text : null);
   }
 
+  /** The tab as the pane shows it, or null when it does not. */
+  shown(id) {
+    const p = props();
+    return p.screens?.find((x) => x.id === id) ?? (id === p.tab ? { id, here: true } : null);
+  }
+
+  /** Shows a tab beside the ones the pane has, or takes it out of them. */
+  beside(row) {
+    if (row?.kind !== "tab" || !props().beside) return;
+    const shown = this.shown(row.id);
+    // The only one the pane shows stays: there would be nothing left in it.
+    if (shown && !(props().screens?.length > 1)) return;
+    this.close();
+    this.send(shown ? "leave" : "beside", row.id);
+  }
+
   /** The first time asks, the second closes: it is a tab of the person's real Chrome. */
   shut(row, cx) {
     if (row?.kind !== "tab") return;
@@ -148,8 +165,9 @@ export default class ChromeTabs extends View {
         .child(div().flex_1().min_w(0).truncate().text_color(on ? t.foreground : t.muted).child(label));
     }
     const a = parts(r.tab.url);
-    const here = r.id === props().tab;
-    const asked = this.asked === r.id;
+    const shown = this.shown(r.id), here = Boolean(shown), needs = Boolean(shown?.needs);
+    const asked = this.asked === r.id, active = this.hover === r.id || on;
+    const splits = props().beside && (!here || props().screens?.length > 1);
     return base
       .on_hover((hovered, cx) => {
         if (hovered) this.hover = r.id;
@@ -163,14 +181,20 @@ export default class ChromeTabs extends View {
           .child(div().flex_shrink(1).min_w(0).truncate().text_color(t.muted).child(a.site))
           .when(Boolean(a.rest), (el) => el.child(div().flex_shrink(1000).min_w(0).truncate().text_color(t.dim).child(a.rest)))))
       .when(here && !asked, (el) => el.child(div().flex_none().px(6).h(18).flex().items_center().rounded(5)
-        .bg(t.accent + "26").text_size(10.5).font_semibold().text_color(t.accent).child("In this pane")))
+        .bg((needs ? t.blocked : t.accent) + "26").text_size(10.5).font_semibold().text_color(needs ? t.blocked : t.accent).child(needs ? "Needs you" : "In this pane")))
       .when(asked, (el) => el.child(div()
         .id(`ct-shut-${r.id}`).flex_none().px(8).h(22).flex().items_center().rounded(6)
         .bg(t.blocked + "2b").text_size(11).font_semibold().text_color(t.blocked)
         .hover((s) => s.bg(t.blocked + "45"))
         .on_click((_e, cx) => { cx.stop_propagation(); this.shut(r, cx); })
         .child("Close tab")))
-      .when(!asked && (this.hover === r.id || on), (el) => el.child(div()
+      .when(!asked && active && splits, (el) => el.child(div()
+        .id(`ct-beside-${r.id}`).flex_none().p(4).rounded(5).text_color(t.dim)
+        .tooltip(here ? "Take it out of the pane  ·  Ctrl+S" : "Show it beside the others  ·  Ctrl+S")
+        .hover((s) => s.bg(t.foreground + "1a").text_color(t.foreground))
+        .on_click((_e, cx) => { cx.stop_propagation(); this.beside(r); })
+        .child(svg("mods/chrome-pane-tabs/beside.svg").size(13))))
+      .when(!asked && active, (el) => el.child(div()
         .id(`ct-x-${r.id}`).flex_none().p(4).rounded(5).text_color(t.dim)
         .tooltip("Close this tab in Chrome")
         .hover((s) => s.bg(t.foreground + "1a").text_color(t.foreground))
@@ -218,6 +242,10 @@ export default class ChromeTabs extends View {
           cx.stop_propagation();
           return this.shut(rows[at], cx);
         }
+        if (k === "s" && e.modifiers.control) {
+          cx.stop_propagation();
+          return this.beside(rows[at]);
+        }
       })
       .child(h_flex().mx(8).h(34).flex_none().px(10).gap(8).items_center().rounded(9).border_1().border_color(t.accent).bg(t.background)
         .child(svg("mods/chrome-pane-tabs/search.svg").size(14).flex_none().text_color(t.dim))
@@ -239,6 +267,7 @@ export default class ChromeTabs extends View {
       .child(h_flex().h(28).flex_none().px(14).gap(12).items_center().border_t(1).border_color(t.border).text_size(10.5)
         .child(hint("↑↓", "move"))
         .child(hint("Enter", "show"))
+        .when(Boolean(props()?.beside), (el) => el.child(hint("Ctrl+S", "beside")))
         .child(hint("Ctrl+D", "close tab"))
         .child(div().flex_1())
         .child(hint("Esc", "leave")));

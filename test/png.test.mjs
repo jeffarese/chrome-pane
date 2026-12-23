@@ -7,22 +7,31 @@ import { changedCells, crcByHand, decodePng, encodePng } from '../src/png.mjs';
 function picture(w, h, f) {
   const stride = 1 + w * 3, data = Buffer.alloc(stride * h);
   for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) data.set(f(x, y), y * stride + 1 + x * 3);
-  return { w, h, bpp: 3, color: 2, stride, data };
+  return { w, h, bpp: 3, color: 2, stride, lead: 1, data };
 }
 const plain = (x, y) => [x * 7 & 255, y * 5 & 255, (x + y) & 255];
+/** A picture's pixels alone, whatever its rows are padded with. */
+const pixels = (img) => Buffer.concat(Array.from({ length: img.h }, (_, y) => img.data.subarray(y * img.stride + img.lead, y * img.stride + img.lead + img.w * img.bpp)));
 
 test('a picture written and read again is the same', () => {
   const img = picture(40, 30, plain);
   const back = decodePng(encodePng(img, 0, 0, 40, 30));
   assert.equal(back.w, 40); assert.equal(back.h, 30);
-  assert.ok(back.data.equals(img.data));
+  assert.ok(pixels(back).equals(pixels(img)));
   const part = decodePng(encodePng(img, 10, 5, 8, 4).toString('base64'));
-  assert.deepEqual([...part.data.subarray(1, 4)], plain(10, 5));
-  assert.deepEqual([...part.data.subarray(part.stride * 3 + 1 + 7 * 3, part.stride * 3 + 4 + 7 * 3)], plain(17, 8));
+  assert.deepEqual([...pixels(part).subarray(0, 3)], plain(10, 5));
+  assert.deepEqual([...part.data.subarray(part.stride * 3 + part.lead + 7 * 3, part.stride * 3 + part.lead + 3 + 7 * 3)], plain(17, 8));
+});
+
+test('rows of any width are read, four bytes at a time or not', () => {
+  for (const w of [1, 2, 3, 5, 6, 7, 8, 21]) {
+    const img = picture(w, 9, (x, y) => [x * 91 + y * 53 & 255, 255 - (x * y & 255), y * 200 & 255]);
+    assert.ok(pixels(decodePng(encodePng(img, 0, 0, w, 9))).equals(pixels(img)), `${w} wide`);
+  }
 });
 
 test('every way a PNG stores a row is read', () => {
-  const img = picture(16, 12, plain), stride = img.stride, bpp = 3;
+  const img = picture(17, 12, plain), stride = img.stride, bpp = 3;
   for (const filter of [1, 2, 3, 4]) {
     const rows = Buffer.alloc(img.data.length);
     for (let y = 0; y < img.h; y++) {
@@ -35,12 +44,12 @@ test('every way a PNG stores a row is read', () => {
       }
     }
     // The same file encodePng writes, with these rows in it.
-    const png = encodePng(img, 0, 0, 16, 12), idatAt = png.indexOf('IDAT', 0, 'latin1');
+    const png = encodePng(img, 0, 0, 17, 12), idatAt = png.indexOf('IDAT', 0, 'latin1');
     const head = png.subarray(0, idatAt - 4), packed = zlib.deflateSync(rows);
     const len = Buffer.alloc(4); len.writeUInt32BE(packed.length);
     const crc = Buffer.alloc(4); crc.writeUInt32BE(zlib.crc32(packed, zlib.crc32(Buffer.from('IDAT'))) >>> 0);
     const back = decodePng(Buffer.concat([head, len, Buffer.from('IDAT'), packed, crc, png.subarray(png.length - 12)]));
-    assert.ok(back && back.data.equals(img.data), `filter ${filter}`);
+    assert.ok(back && pixels(back).equals(pixels(img)), `filter ${filter}`);
   }
   assert.equal(decodePng('not a png'), null);
 });

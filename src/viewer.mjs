@@ -1,29 +1,39 @@
-// The viewer: one Chrome tab drawn in this terminal, with the mouse and keyboard sent to it.
-import { createHash } from 'node:crypto';
+// The viewer: Chrome tabs drawn in this terminal, one or several side by side, with the mouse
+// and the keyboard sent to them. Each tab is a Screen (screen.mjs), with its frames and what is
+// known of its page; this is what is around them: the terminal, the bar, where each tab goes,
+// which one has the keyboard and which one needs the person, the list of Chrome's tabs, and
+// what agents and the multiplexer ask.
 import fs from 'node:fs';
 import { fileURLToPath } from 'node:url';
+import { calls, unread } from './attention.mjs';
 import { actAt, barParts, editKey, editOf, looks, paint } from './bar.mjs';
-import { connect } from './cdp.mjs';
+import { canConnect, connect } from './cdp.mjs';
 import { hostOf } from './hosts.mjs';
 import { InputParser } from './input.mjs';
 import { keyCalls } from './keys.mjs';
-import { drawnBy, notesDir, readAsk, readNote, registerPane, setDrawnBy, takeActs, unregisterPane, writeAsk, writeBar } from './panes.mjs';
-import { changedCells, decodePng, encodePng } from './png.mjs';
-import { fit, normalizeUrl, oneLine, place, pngSize, toPage } from './util.mjs';
+import { Link } from './link.mjs';
+import { doneNeed, drawnBy, keepBeating, notesDir, ownNote, readAsk, readNeed, readNote, registerPane, setDrawnBy, takeActs, unregisterPane, writeAsk, writeBar, writeNeed } from './panes.mjs';
+import { socketPath } from './paths.mjs';
+import { Screen } from './screen.mjs';
+import { layout, MOST, stripParts, titleParts } from './split.mjs';
+import { fit, normalizeUrl, oneLine } from './util.mjs';
 
 const ST = '\x1b\\';
-// The ids of the questions asked of the screens, above every picture's.
-const PROBE = 4100000;
-// A picture of more characters than this is not sent whole to a screen on another computer:
-// Herdr drops what it holds for a screen that is behind once that passes four megabytes or so.
-const BIG = 3000000;
 const MOUSE_ON = '\x1b[?1000h\x1b[?1002h\x1b[?1003h\x1b[?1006h';
 const MOUSE_OFF = '\x1b[?1016l\x1b[?1006l\x1b[?1003l\x1b[?1002l\x1b[?1000l';
 const BUTTONS = ['left', 'middle', 'right'];
 // Asks the terminal its text and background colours: the bar is drawn in shades of them.
 const COLORS = `\x1b]10;?${ST}\x1b]11;?${ST}`;
+// Clears the pane, and frees every picture the terminal holds for it.
+const WIPE = `\x1b_Ga=d,d=A,q=2${ST}\x1b[0m\x1b[2J`;
 // This program, for the controls a multiplexer draws: they run it to say what was clicked.
 const MAIN = fileURLToPath(new URL('./chrome-pane.mjs', import.meta.url));
+const WAITING = 'Waiting for Chrome: accept its “Allow remote debugging?” prompt.\nIf you do not see it, switch to Chrome — it can open behind other windows.';
+// The connection ended: this long until the first try to connect again, and until each one at most.
+const SOON = 1000, LATEST = 5000;
+// A prompt of Chrome's that was open at least this long was answered, with no: one that Chrome
+// turned away by itself (it is starting, or gone) ends at once.
+const ANSWERED = 1000;
 // Whether what has the keyboard in the page takes text. A frame of another site cannot be looked
 // into: it may well be a field.
 const TYPING = `(() => {
@@ -56,13 +66,19 @@ export class Viewer {
     this.pixelMouse = false;
     this.mode = 'message';       // message | page | tabs
     this.message = 'Connecting to Chrome…';
+    this.screens = [];           // the tabs the pane has, in the order they are laid out
+    this.here = null;            // the one with the keyboard, which the bar is about
+    this.zoom = false;           // only that one is shown, large; the others wait
+    this.titles = [];            // the lines over the tabs, as drawn: { row, col0, cols, parts, screen }
+    this.work = null;            // the one agents act on, but for those with a tab of their own:
+    this.owners = new Map();     // an agent's terminal ('' outside a multiplexer) -> its Screen; null: that left the pane
+    this.news = new Set();       // tabs whose title counts more unread things than when last looked at
+    this.counted = new Map();    // tab -> how many its title counts
     this.edit = null;            // the address being typed ({ text, cur, all }), or null
     this.parts = [];             // the bar as drawn: its pieces, and what a click on each does
     this.hot = null;             // the button of the bar under the mouse
     this.colors = { fg: null, bg: null }; // the terminal's own, once it has told them
     this.look = looks();         // how the bar's pieces are painted
-    this.loading = false;        // the page is on its way
-    this.hist = { back: false, fwd: false }; // whether the tab has a page to go back or forward to
     this.pageIds = new Set();    // Chrome's tabs, to count them
     this.host = null;            // the multiplexer this runs in, if any
     this.hosted = false;         // the multiplexer draws the controls: no bar of this viewer's own
@@ -70,72 +86,34 @@ export class Viewer {
     this.focusN = 0;             // counts the times its address field was asked for (Ctrl+L)
     this.pickN = 0;              // and the times the list of tabs was (Ctrl+T), where the multiplexer shows its own
     this.hostTabs = false;       // the multiplexer has a list of tabs of its own to show
+    this.hostNeeds = false;      // its controls say what a tab needs the person for
     this.said = '';              // what it was last told the bar says
-    this.tab = null;             // { targetId, sid, title, url }
+    this.status = 'idle';        // what it was last told of the pane: idle, or blocked (a tab needs the person)
     this.where = {};             // the multiplexer's terminal this runs in, and what it says of its tab, if any
-    this.agent = null;           // what an agent is doing to the tab right now, for the bar
-    this.geom = null;
     // auto: half the pixels while the page moves, the sharp picture once it rests.
     // sharp: every frame at full size. fast: never the sharp one.
     this.quality = ['sharp', 'fast'].includes(opts.quality) ? opts.quality : 'auto';
-    this.nextImage = 0;          // the last image id given to the terminal
-    this.shown = 0;              // the image on screen
-    this.cache = new Map();      // a frame's hash -> the image of it the terminal still holds
-    this.res = 'full';           // the size Chrome is asked for frames at: full, or half while the page moves
-    this.resAt = 0;              // when that was last changed
-    this.castSeq = 0;            // supersedes in-flight cast() calls when resized or re-attached
-    this.framesLock = Promise.resolve(); // serializes Page.stopScreencast -> Page.startScreencast
-    this.flat = false;           // Chrome's full-size frames have no more pixels than the half-size ones
-    this.gen = 0;                // counts the pictures Chrome sent
-    this.lastHash = null;
-    this.runAt = 0;              // when the frames coming one after another began
-    this.wholeInRun = 0;         // how many of those were sent whole
-    this.raw = null;             // the pixels of the frame on screen, to send only what changes
-    this.tiles = [];             // the small pictures laid over the big one since it was sent
-    this.z = 0;
-    this.nextAt = 0;             // no picture before then: the link has what was sent to carry
-    this.probe = 0;              // the last question asked of the screens showing this pane
-    this.asked = new Map();      // question -> how many screens have answered it
-    this.viewers = 0;            // how many screens answer: the next picture waits for all of them
-    this.settling = null;        // the question the next picture is waiting on
-    this.unsettled = 0;          // characters of pictures written since the last question
-    this.speed = 0;              // characters a millisecond the slowest screen took its last big picture at
-    this.heavy = false;          // full-size pictures of this page are more than a far screen can be sent
-    this.shownAs = '';           // the cells the picture on screen was placed in, to place it again
-    this.checkedAt = 0;
-    this.lostAt = 0;
-    this.lostWait = 0;
-    this.carefulUntil = 0;       // until then, pictures go by the clock: a screen stopped answering
-    this.prevFrameAt = 0;
-    this.held = 0;
-    this.lastClick = { t: 0, x: 0, y: 0, button: '', count: 0 };
-    this.frame = null;
-    this.drawing = false;
-    this.lastDraw = 0;
     this.minFrameMs = 1000 / (opts.fps || 20);
-    // Characters a millisecond the terminal is given, at most: what a link to another computer
-    // carries without falling behind (3 MB a second unless told otherwise).
-    this.rate = (opts.rate > 0 ? opts.rate : 3) * 1000;
     this.tiling = opts.parts !== false;
+    this.held = 0;               // the mouse buttons that are down
+    this.heldIn = null;          // the tab they went down in: a drag stays its own
+    this.lastClick = { t: 0, x: 0, y: 0, button: '', count: 0 };
     this.tabs = [];
     this.sel = 0;
     this.closing = null;         // the tab that x was pressed on in the list: closed if x is pressed again
-    this.resend = false;         // Ctrl+R was pressed on the answer to a sent form: sent again if pressed again
     this.notice = null;          // a line shown in the bar for a moment
-    this.backTo = null;          // the tab to return to when the one shown, which its page opened, closes
+    this.bridgeState = 'connecting'; // connecting | waiting (for the person to allow Chrome's connection) | ready | disconnected
+    this.offline = false;        // the connection to Chrome ended, and the next try to connect has not begun
+    this.retryIn = SOON;         // how long until that one
+    this.waitedAt = 0;           // when Chrome began to ask the person to allow the connection, if it does
+    this.wanted = null;          // a page an agent asked for before the connection was there: { url, at }
+    this.kept = [];              // the tabs the pane had when it did
+    this.restoring = false;      // they are on their way back
+    this.without = [];           // the agents whose own tab had left it by then
+    this.gone = [];              // the ones Chrome let go of last: when it quits, it does so first
     this.startedAt = Date.now();
-    this.dialog = null;
-    this.hidden = false;         // Chrome isn't drawing the tab (it's behind another one, or its window is covered)
-    this.mayFront = false;       // one automatic bring-to-front is owed: set when a tab is opened here
     this.session = opts.session || process.env.CHROME_PANE_SESSION || null;
-    this.sameWindow = Boolean(opts.sameWindow || /^(1|true|yes)$/i.test(process.env.CHROME_PANE_SAME_WINDOW ?? ""));
-    this.everConnected = false;
-    this.reconnecting = false;
-    this.reconnectTimer = null;
-    this.reconnectDelay = 1000;
-    this.lastTab = null;         // { targetId, url } to restore on reconnect
-    this.timersStarted = false;
-    this.bridgeState = "connecting";
+    this.sameWindow = Boolean(opts.sameWindow || /^(1|true|yes)$/i.test(process.env.CHROME_PANE_SAME_WINDOW ?? ''));
     // CHROME_PANE_DEBUG=<file>: what came in from the terminal and from Chrome, one line each.
     // CHROME_PANE_DEBUG logs everything, keys and addresses included. CHROME_PANE_TRACE logs
     // only what is drawn and when: safe to leave on in a pane someone types passwords in.
@@ -149,24 +127,19 @@ export class Viewer {
       try { fs.fchmodSync(fd, 0o600); } catch {}
       this.debug = (...a) => fs.writeSync(fd, `${Date.now() % 10000000} ${a.map((x) => (typeof x === 'string' ? x : JSON.stringify(x))).join(' ')}\n`);
     }
+    this.link = new Link(this.out, { rate: opts.rate, debug: this.debug, onWake: () => this.woke() });
   }
 
   w(s) { return this.out.write(s); }
   flushed() { return new Promise((r) => this.out.write('', r)); }
+  /** The tab the bar is about. */
+  get tab() { return this.here?.tab ?? null; }
   get scale() { return this.opts.scale || (this.term.cellH >= 26 ? 2 : 1); }
-  /** The share of the pane's pixels (per side) that moving frames are sent at. */
-  get motion() { return this.quality === 'sharp' ? 1 : this.scale < 2 ? (this.heavy ? 0.5 : 1) : 1 / this.scale; }
-  /** Whether the size of the frames follows the page: half while it moves, full once it rests. */
-  get adaptive() { return this.motion < 1 && this.quality === 'auto' && !this.flat && !this.heavy; }
-  /** A screen on another computer: it takes pictures slower than any screen on this one would. */
-  get far() { return this.viewers > 0 && this.speed > 0 && this.speed < 8000; }
   /** The pane's size as one value: its cells and their pixels. */
   sizeKey() { return `${this.term.cols}x${this.term.rows} ${this.term.cellW}x${this.term.cellH} ${this.term.bar}`; }
-
-  area() {
-    const cols = this.term.cols, rows = Math.max(1, this.term.rows - this.term.bar);
-    return { cols, rows, pxW: cols * this.term.cellW, pxH: rows * this.term.cellH };
-  }
+  /** The cells under the bar. */
+  area() { return { col0: 0, row0: this.term.bar, cols: this.term.cols, rows: Math.max(1, this.term.rows - this.term.bar) }; }
+  screenOf(targetId) { return this.screens.find((s) => s.tab?.targetId === targetId) ?? null; }
 
   // ------------------------------------------------------------------ start and stop
 
@@ -187,7 +160,8 @@ export class Viewer {
     try { this.host = hostOf(); } catch {}
     try { this.where = this.host?.where(process.env) ?? {}; } catch {}
     // The terminal it would be told about is another program's (this runs in a terminal inside it).
-    try { if (this.host?.publish && this.host.mine && !this.host.mine(process.env)) this.host = { ...this.host, publish: null }; } catch {}
+    try { if (this.host?.publish && this.host.mine && !this.host.mine(process.env)) this.host = { ...this.host, publish: null, answers: false }; } catch {}
+    this.link.answers = Boolean(this.host?.answers);
     // Where the multiplexer drew the controls last time, it is about to again: no bar meanwhile,
     // or the page would be laid out twice. Nothing claims the pane (its tab is not on screen,
     // the header is gone): the bar comes back.
@@ -200,153 +174,208 @@ export class Viewer {
     // Known from the start, before it shows a tab: an agent asking for a page then asks this
     // pane, and does not open a second one beside it.
     this.announce();
+    keepBeating();
     try {
       fs.mkdirSync(notesDir(), { recursive: true, mode: 0o700 });
-      fs.watch(notesDir(), () => this.readAgent()).unref?.();
+      // Every pane's notes are in that folder: only what is about this one is looked at.
+      fs.watch(notesDir(), (_, name) => { if (!name || ownNote(name, this.screens.flatMap((s) => [s.tab?.targetId, s.backTo]))) this.readAgent(); }).unref?.();
     } catch {}
     this.out.on('resize', () => this.onResize());
     await this.measure();
     this.draw();
-    await this.connectAndStart();
+    try { await this.connect(); } catch (e) { return this.fail(e.message); }
+    setInterval(() => { for (const s of this.screens) if (s.box) s.refreshInfo(); }, 2000).unref();
+    // The tabs it does not show too: Chrome says when one goes to another page, and not when a
+    // title begins to count new mail.
+    setInterval(() => { if (this.ready && !this.link.asleep) this.pages().catch(() => {}); }, 5000).unref();
+    setInterval(() => { for (const s of this.screens) s.check(); }, 3000).unref();
+    setInterval(() => this.tellStatus(), 1000).unref();
+    // A multiplexer makes a cell size up for a pane no window shows, and need not say when a
+    // window then gives it a real one (the columns and rows may stay the same): asked again.
+    // And its colours, which a change of theme changes.
+    setInterval(() => this.w(`\x1b[16t${COLORS}`), 3000).unref();
+    await this.begin();
   }
 
-  /** Connects to the bridge (or reconnects after Chrome restarts) and restores or opens the tab. */
-  async connectAndStart(restoring = false) {
-    if (this.quitting) return;
-    clearTimeout(this.reconnectTimer);
-    this.reconnectTimer = null;
-    let cdp;
-    try {
-      cdp = await connect(this.opts);
-    } catch (e) {
-      if (!this.everConnected && !restoring) return this.fail(e.message);
-      return this.scheduleReconnect(e.message);
-    }
-    if (this.quitting) { cdp.close(); return; }
+  /** Connects to Chrome, through the bridge. Resolves once Chrome lets it in. */
+  async connect() {
+    this.waitedAt = 0;
+    const cdp = await connect(this.opts);
+    if (this.quitting) return cdp.close();
     this.cdp = cdp;
-    const waitMsg = 'Waiting for Chrome: accept its “Allow remote debugging?” prompt.\nIf you do not see it, switch to Chrome — it can open behind other windows.';
-    const onWaiting = () => { this.bridgeState = 'waiting'; this.announce(); this.say(waitMsg); };
-    cdp.on('bridge', (state) => { if (state === 'waiting') onWaiting(); });
-    cdp.on('close', (why) => {
-      if (this.cdp !== cdp || this.quitting) return;
-      if (!this.everConnected) return this.fail(why || 'The connection to Chrome ended.');
-      this.onDisconnect(why || 'The connection to Chrome ended.');
-    });
+    const waiting = () => { this.waitedAt ||= Date.now(); this.bridgeState = 'waiting'; this.announce(); this.say(WAITING); };
+    cdp.on('bridge', (state) => { if (state === 'waiting') waiting(); });
+    cdp.on('close', (why) => { if (this.cdp === cdp) this.cut(why); });
     cdp.on('event', (method, params, sid) => { if (this.cdp === cdp) this.onEvent(method, params, sid); });
-    if (cdp.state === 'waiting') onWaiting();
-    try { await cdp.ready(); } catch (e) {
-      if (!this.everConnected && !restoring) return this.fail(e.message);
-      return this.scheduleReconnect(e.message);
-    }
-    if (this.cdp !== cdp || this.quitting) return;
-    this.everConnected = true;
-    this.reconnecting = false;
-    this.reconnectDelay = 1000;
-    this.bridgeState = 'ready';
+    if (cdp.state === 'waiting') waiting();
+    await cdp.ready();
+    this.ready = true;
+    this.retryIn = SOON;
+    this.bridgeState = 'connecting';
     this.announce();
     await cdp.send('Target.setDiscoverTargets', { discover: true });
     // The tabs Chrome already told this connection about are not announced again: counted now.
     this.pages().then(() => this.drawBar()).catch(() => {});
-    if (!this.timersStarted) {
-      this.timersStarted = true;
-      setInterval(() => this.refreshInfo(), 2000).unref();
-      setInterval(() => this.check(), 3000).unref();
-      // A multiplexer makes a cell size up for a pane no window shows, and need not say when a
-      // window then gives it a real one (the columns and rows may stay the same): asked again.
-      // And its colours, which a change of theme changes.
-      setInterval(() => this.w(`\x1b[16t${COLORS}`), 3000).unref();
+  }
+
+  /**
+   * The connection ended: Chrome quit or was updated, or someone stopped the bridge. The pane
+   * stays, says so, and connects again to the same tabs (see again).
+   */
+  cut(why) {
+    if (this.quitting || !this.ready) return;
+    // Cut again before they were all back, there is no more to keep than there was.
+    if (!this.restoring) {
+      this.kept = [...this.justGone(), ...this.screens.filter((s) => s.tab).map((s) => this.entry(s))].sort((a, b) => a.n - b.n);
+      // The agents whose tab had left the pane before: it still has, when the others are back.
+      this.without = [...this.owners].filter(([, s]) => !s).map(([by]) => by);
     }
-    if (restoring) await this.restoreAfterReconnect();
-    else await this.begin();
+    this.restoring = false;
+    this.gone = [];
+    for (const s of this.screens) s.detach();
+    this.noTabs();
+    // Nothing that was begun can go on: else Enter would answer that, and not connect again.
+    this.edit = null;
+    this.closing = null;
+    this.pageIds.clear();
+    this.again(why || 'the connection ended');
   }
 
-  onDisconnect(why) {
-    if (this.quitting || this.reconnecting) return;
-    this.reconnecting = true;
-    this.bridgeState = 'disconnected';
-    if (this.tab) this.lastTab = { targetId: this.tab.targetId, url: this.tab.url };
-    this.tab = null;
-    this.dialog = null;
-    this.announce();
-    this.scheduleReconnect(why);
-  }
-
-  scheduleReconnect(why) {
+  /**
+   * Not connected: says why, and tries again in a moment, later each time. Once the person has
+   * said no to Chrome's prompt it waits for them (or for another pane's connection), or the
+   * prompt would be back a second later, for ever.
+   */
+  again(why) {
     if (this.quitting) return;
-    this.reconnecting = true;
-    const secs = Math.max(1, Math.round(this.reconnectDelay / 1000));
-    this.say(`Disconnected from Chrome (${why}).\nReconnecting in ${secs}s…  Enter: retry now · Ctrl+Q: quit`);
-    clearTimeout(this.reconnectTimer);
-    this.reconnectTimer = setTimeout(() => {
-      this.reconnectTimer = null;
-      this.connectAndStart(true);
-    }, this.reconnectDelay);
-    this.reconnectTimer.unref?.();
-    this.reconnectDelay = Math.min(this.reconnectDelay * 2, 5000);
+    this.ready = false;
+    this.offline = true;
+    this.bridgeState = 'disconnected';
+    why = oneLine(why).replace(/\.$/, '');
+    const no = this.waitedAt && Date.now() - this.waitedAt > ANSWERED;
+    this.waitedAt = 0;
+    clearTimeout(this.retryTimer);
+    const shared = async () => {
+      if (await canConnect(this.opts.socket || socketPath())) return this.reconnect();
+      if (this.offline) { this.retryTimer = setTimeout(shared, LATEST); this.retryTimer.unref?.(); }
+    };
+    this.retryTimer = setTimeout(no ? shared : () => this.reconnect(), no ? LATEST : this.retryIn);
+    this.retryTimer.unref?.();
+    this.tellOffline(no ? `Not connected to Chrome (${why}).\nEnter: connect again · Ctrl+Q: quit`
+      : `Disconnected from Chrome (${why}).\nReconnecting in ${Math.round(this.retryIn / 1000)}s…  Enter: retry now · Ctrl+Q: quit`);
+    this.retryIn = no ? SOON : Math.min(this.retryIn * 2, LATEST);
+    this.announce();
+  }
+  tellOffline(text) { this.mode = 'message'; this.message = text; this.draw(); }
+
+  /** A tab of the pane as cut() keeps it: what it was, and whose. */
+  entry(s) {
+    return { targetId: s.tab.targetId, url: s.tab.url, n: this.screens.indexOf(s), here: s === this.here, work: s === this.work,
+      by: [...this.owners].filter(([, x]) => x === s).map(([by]) => by), at: Date.now() };
+  }
+  justGone() { return this.gone.filter((g) => Date.now() - g.at < 3000); }
+
+  /** Connected, with the tabs there are to show. With none: the page an agent waits for, or the list of Chrome's. */
+  async settled(note = '') {
+    const { url, at } = this.wanted ?? {};
+    this.wanted = null;
+    this.bridgeState = 'ready';
+    if (this.screens.length) return this.announce();
+    this.owners.clear();
+    this.announce();
+    if (url && Date.now() - at < 60000) await this.open(url);
+    else await this.showTabs(note);
   }
 
-  async restoreAfterReconnect() {
+  /** Connects again after cut(), to the same tabs. */
+  async reconnect() {
+    if (!this.offline) return;
+    this.offline = false;
+    clearTimeout(this.retryTimer);
+    this.bridgeState = 'connecting';
+    this.announce();
+    this.say('Connecting to Chrome…');
     try {
-      const pages = await this.pages();
-      if (this.lastTab) {
-        const same = pages.find((t) => t.targetId === this.lastTab.targetId)
-          ?? (this.lastTab.url ? pages.find((t) => t.url === this.lastTab.url) : null);
-        if (same) return await this.attach(same.targetId);
+      await this.connect();
+      if (this.quitting) return;
+      this.restoring = true;
+      const { cdp, kept } = this, still = () => this.ready && this.cdp === cdp;
+      const has = (k) => pages.some((p) => p.targetId === k.targetId || p.url === k.url);
+      let pages = await this.pages();
+      // A Chrome that has just started may still be opening its tabs again.
+      const same = pages.some((p) => kept.some((k) => k.targetId === p.targetId));
+      for (let i = 0; i < 16 && !same && still() && !kept.every(has); i++) { await sleep(250); pages = await this.pages(); }
+      for (const k of kept) {
+        if (!still()) return;
+        // Chrome gives its tabs new ids when it starts: the one with the same address then.
+        const t = pages.find((p) => p.targetId === k.targetId) ?? pages.find((p) => p.url === k.url && !this.screenOf(p.targetId));
+        const s = t ? await this.show(t.targetId, { beside: this.screens.length > 0, focus: k.here }).catch(() => null) : null;
+        // Each agent has its own again, or knows that it is gone: never another in its place.
+        for (const by of k.by) this.owners.set(by, s);
+        if (s && k.work) this.work = s;
       }
-      await this.showTabs('Reconnected to Chrome.');
-    } catch (e) { this.scheduleReconnect(e.message); }
+      if (!still()) return;
+      this.restoring = false;
+      this.kept = [];
+      for (const by of this.without) if (!this.owners.has(by)) this.owners.set(by, null);
+      await this.settled('Reconnected to Chrome.');
+    } catch (e) {
+      // Connected, and it is the page that would not open; or cut again, which has been seen to.
+      if (this.ready) { this.restoring = false; this.showTabs(oneLine(e.message)).catch(() => {}); }
+      else if (!this.offline) this.again(e.message);
+    }
   }
 
-  /** Opens a new tab, in a dedicated Chrome window by default so main-window tab switches do not pause the pane. */
+  /**
+   * Opens a tab in Chrome: in a window of its own that takes no focus, so that turning to another
+   * tab in the person's own window does not pause the pane (one before 159 draws only the tab in
+   * front). `--same-window`: in that window.
+   */
   async createTab(url) {
-    const cleanUrl = normalizeUrl(url) ?? 'about:blank';
-    const profile = this.opts.profile && this.cdp?.transport === 'extension' ? { profile: this.opts.profile } : {};
+    const at = { url: normalizeUrl(url) ?? 'about:blank', background: true };
+    // Only the extension opens tabs in a profile by its name.
+    if (this.opts.profile && this.cdp?.transport === 'extension') at.profile = this.opts.profile;
     if (!this.sameWindow) {
-      try {
-        return await this.cdp.send('Target.createTarget', { url: cleanUrl, background: true, newWindow: true, ...profile });
-      } catch (e) {
-        if (profile.profile && /no connected Chrome profile/i.test(e.message)) throw e;
-      }
+      try { return await this.cdp.send('Target.createTarget', { ...at, newWindow: true }); }
+      catch (e) { if (at.profile && /no connected Chrome profile/i.test(e.message)) throw e; }
     }
-    return await this.cdp.send('Target.createTarget', { url: cleanUrl, background: true, ...profile });
+    return await this.cdp.send('Target.createTarget', at);
   }
 
   /** Asks the terminal for its cell size and whether it reports the mouse in pixels. */
   measure() {
     return new Promise((resolve) => {
       this.measured = resolve;
-      this.w(`\x1b[16t\x1b[?1016$p${COLORS}${this.question()}\x1b[c`);
+      this.w(`\x1b[16t\x1b[?1016$p${COLORS}${this.link.question()}\x1b[c`);
       setTimeout(resolve, 700);
     }).then(() => { this.measured = null; if (!this.pixelMouse) this.w('\x1b[?1016l'); });
   }
 
   async begin() {
-    const o = this.opts;
+    const o = this.opts, urls = o.urls ?? (o.url ? [o.url] : []), tabs = [o.tab ?? []].flat();
     try {
-      if (o.url) {
-        const { targetId } = await this.createTab(o.url);
-        return await this.attach(targetId);
+      for (const url of urls.slice(0, MOST)) await this.open(url, { beside: this.screens.length > 0, focus: false });
+      if (tabs.length) {
+        let pages = await this.pages();
+        if (o.profile) {
+          const its = String(o.profile).trim().toLowerCase(), some = pages.filter((t) => [t.profile, t.profileId].some((p) => String(p || '').toLowerCase() === its));
+          if (some.length) pages = some;
+        }
+        for (const tab of tabs) {
+          const want = String(tab).toLowerCase(), free = pages.filter((t) => !this.screenOf(t.targetId));
+          const hit = free.find((t) => t.targetId === tab) ?? free.find((t) => `${t.title} ${t.url}`.toLowerCase().includes(want));
+          if (hit && this.screens.length < MOST) await this.show(hit.targetId, { beside: this.screens.length > 0, focus: false });
+        }
       }
-      let pages = await this.pages();
-      if (o.profile) {
-        const wantP = String(o.profile).trim().toLowerCase();
-        const filtered = pages.filter((t) => String(t.profile || '').toLowerCase() === wantP || String(t.profileId || '').toLowerCase() === wantP);
-        if (filtered.length) pages = filtered;
-      }
-      if (o.tab) {
-        const want = String(o.tab).toLowerCase();
-        const hit = pages.find((t) => t.targetId === o.tab) ?? pages.find((t) => `${t.title} ${t.url}`.toLowerCase().includes(want));
-        if (hit) return await this.attach(hit.targetId);
-      }
-      await this.showTabs();
-    } catch (e) { this.fail(e.message); }
+      await this.settled();
+    } catch (e) { if (!this.offline) this.fail(e.message); }
   }
 
   restore() {
     if (this.restored) return;
     this.restored = true;
     try {
-      this.out.write(`${this.forget()}${MOUSE_OFF}\x1b[?2004l\x1b[?25h\x1b[?1049l`);
+      this.out.write(`${WIPE}${MOUSE_OFF}\x1b[?2004l\x1b[?25h\x1b[?1049l`);
       if (this.inp.isTTY) this.inp.setRawMode(false);
     } catch {}
   }
@@ -354,9 +383,9 @@ export class Viewer {
   async quit(code = 0) {
     if (this.quitting) return;
     this.quitting = true;
-    clearTimeout(this.reconnectTimer);
-    // Detaching gives the tab its own size back before we go.
-    if (this.tab?.sid && this.cdp && !this.cdp.closed) await Promise.race([this.cdp.send('Target.detachFromTarget', { sessionId: this.tab.sid }).catch(() => {}), sleep(500)]);
+    clearTimeout(this.retryTimer);
+    // Detaching gives the tabs their own size back before we go.
+    if (this.cdp && !this.cdp.closed) await Promise.race([Promise.all(this.screens.map((s) => s.detach())), sleep(500)]);
     await this.unpublish();
     this.restore();
     await Promise.race([this.flushed(), sleep(300)]);
@@ -382,351 +411,296 @@ export class Viewer {
   }
 
   say(text) {
+    // That it connects again stays on screen, whatever else failed for the same reason.
+    if (this.offline) return;
     if (this.mode === 'message' && this.message === text) return;
     this.mode = 'message'; this.message = text; this.draw();
   }
 
-  // ------------------------------------------------------------------ the tab being shown
+  /** Chrome would not show a tab as it was asked to. */
+  refused(s, e) {
+    if (this.screens.length > 1) this.note(`Chrome refused: ${e.message}`);
+    else this.say(`Chrome refused: ${e.message}`);
+  }
+
+  // ------------------------------------------------------------------ the tabs the pane shows
 
   async pages() {
     const pages = (await this.cdp.send('Target.getTargets')).targetInfos.filter(isPage);
     this.pageIds = new Set(pages.map((t) => t.targetId));
+    for (const t of pages) this.count(t);
     return pages;
   }
 
-  /** Shows that tab. `backTo`: the tab whose page opened it, to return to when it closes. */
-  async attach(targetId, backTo = null) {
-    await this.detach();
-    this.backTo = backTo;
-    const { sessionId: sid } = await this.cdp.send('Target.attachToTarget', { targetId, flatten: true });
-    const { targetInfo } = await this.cdp.send('Target.getTargetInfo', { targetId });
-    // zoom: Chrome's zoom of this page (80% is 0.8; Chrome keeps one per site). points: the size
-    // this pane gave the page, in the window's points. view: what the page shows, in CSS pixels.
-    // posted: the page is the answer to a form that was sent (null: not known yet).
-    this.tab = { targetId, sid, frameId: targetId, title: targetInfo.title, url: targetInfo.url, zoom: 1, points: null, view: null, posted: null };
-    this.lastTab = { targetId, url: targetInfo.url };
-    this.shownAt = Date.now();
+  /**
+   * Shows a tab of Chrome: in place of the one with the keyboard, or `beside` the tabs the pane
+   * has. One the pane has already is only turned to. `focus`: it gets the keyboard. `by`: the
+   * agent (its terminal) that asked, whose commands then act on it. `into`: in place of that one
+   * of the pane's tabs.
+   */
+  async show(targetId, { beside = false, focus = true, by, into = this.here } = {}) {
+    let s = this.screenOf(targetId);
+    if (!s) {
+      const add = beside || !this.here;
+      if (add && this.screens.length >= MOST) throw new Error(`a pane shows ${MOST} tabs at most`);
+      s = add ? new Screen(this) : into;
+      if (add) {
+        // At the end: the others keep their numbers.
+        this.screens.push(s);
+        // Asked to be beside the others by the person: they are all shown.
+        if (focus) this.zoom = false;
+      }
+      if (focus || !this.here) this.here = s;
+      this.work ??= s;
+      try { await s.attach(targetId); } catch (e) { if (add || !(s.tab || s.attaching)) await this.leave(s); throw e; }
+    } else if (focus) this.focus(s);
+    if (by !== undefined) this.workOn(s, by);
+    return s;
+  }
+
+  /** Opens an address in a new tab of Chrome and shows it (see show). */
+  async open(url, how) {
+    const { targetId } = await this.createTab(url);
+    return this.show(targetId, how);
+  }
+
+  /** A Screen took a tab: the pane is laid out with it. */
+  took(s) {
+    // A tab an agent opens beside the others does not take the list away from under the person.
+    // Nor the address they are typing: the rest of it would go into the page.
+    if (this.mode !== 'tabs' || s === this.here) this.mode = 'page';
+    if (s === this.here) this.edit = null;
+    this.looked(s);
+    this.readAgent();
     this.announce();
-    this.mode = 'page';
+    this.arrange(s);
+  }
+
+  /** From now on, that agent's commands act on this tab (`by` '': outside a multiplexer, where agents can't be told apart). */
+  workOn(s, by = '') {
+    this.owners.set(by, s);
+    if (!by) this.work = s;
+    this.announce();
+  }
+
+  /** Gives a tab the keyboard. */
+  focus(s) {
+    if (this.mode === 'tabs') { this.mode = 'page'; this.here = s; this.looked(s); return this.arrange(); }
+    if (s === this.here) return;
+    this.here = s;
     this.edit = null;
-    this.dialog = null;
-    this.resend = false;
-    this.loading = false;
-    this.hist = { back: false, fwd: false };
-    this.geom = null;
-    this.hidden = false;
-    this.mayFront = true;
-    // What was written before (a message, the list of tabs) must not show through where no picture is yet.
-    this.w(`${this.forget()}\x1b[0m\x1b[2J`);
-    this.draw();
-    await this.cdp.send('Page.enable', {}, sid);
-    try {
-      const ft = await this.cdp.send('Page.getFrameTree', {}, sid);
-      if (this.tab?.sid === sid && ft?.frameTree?.frame?.id) this.tab.frameId = ft.frameTree.frame.id;
-    } catch {}
-    // Which request brings each page, to know the answer to a sent form (see reload). No body is kept.
-    await this.cdp.send('Network.enable', { maxTotalBufferSize: 0, maxResourceBufferSize: 0 }, sid).catch(() => {});
-    // The page that is there came before this looked: Chrome's history says if a form led to it.
-    this.refreshHistory(this.tab, true);
-    // The tab may not be the one in front in Chrome: it still gets a caret and focus events.
-    await this.cdp.send('Emulation.setFocusEmulationEnabled', { enabled: true }, sid).catch(() => {});
-    await this.cast();
+    this.looked(s);
+    if (this.zoom) return this.arrange();
+    this.drawBar();
+    this.drawTitles();
+  }
+
+  /** The person has turned to that tab: its news are no news any more. */
+  looked(s) { if (s === this.here && s.tab) this.news.delete(s.tab.targetId); }
+
+  /** The next of the pane's tabs gets the keyboard, one that needs the person first. */
+  next() {
+    const at = this.screens.indexOf(this.here), after = [...this.screens.slice(at + 1), ...this.screens.slice(0, at)];
+    const s = after.find((x) => x.calling) ?? after[0];
+    if (s) this.focus(s);
+  }
+
+  /** One tab large, the others waiting; or all of them again. */
+  setZoom(on, s = this.here) {
+    on = Boolean(on) && this.screens.length > 1;
+    if (on === this.zoom && s === this.here) return;
+    this.zoom = on;
+    this.here = s;
+    this.looked(s);
+    this.arrange();
+  }
+
+  /** Takes a tab out of the pane. It stays open in Chrome, at its own size again. */
+  async leave(s) {
+    const i = this.screens.indexOf(s);
+    if (i < 0) return;
+    this.screens.splice(i, 1);
+    if (this.heldIn === s) { this.held = 0; this.heldIn = null; }
+    if (this.here === s) {
+      this.here = this.screens[Math.min(i, this.screens.length - 1)] ?? null;
+      // An address typed for that tab is not for the one after it.
+      if (this.edit) this.newTab = true;
+    }
+    if (this.work === s) this.work = this.here;
+    // Its agent is told so: it must not go on in one of the person's tabs. An empty pane is anyone's.
+    for (const [by, x] of this.owners) if (x === s) this.owners.set(by, null);
+    if (!this.screens.length) this.owners.clear();
+    if (this.screens.length < 2) this.zoom = false;
+    const gone = s.detach();
+    this.announce();
+    if (this.mode === 'page' && this.here) this.arrange();
+    await gone;
+  }
+
+  noTabs() {
+    this.screens = []; this.here = null; this.work = null; this.owners.clear();
+    this.zoom = false; this.held = 0; this.heldIn = null; this.titles = [];
   }
 
   /**
-   * The tab shown is gone: closed, or Chrome let go of it (it says the second before the first
+   * A tab shown is gone: closed, or Chrome let go of it (it says the second before the first
    * when a tab closes). One that a page of this pane had opened (a sign-in window, a link in a
-   * new tab) and that is now closed gives the pane back to that page; otherwise, the list of tabs.
+   * new tab) and that is now closed gives its place back to that page; otherwise the pane shows
+   * the tabs it still has, or the list of Chrome's.
    */
-  async lost(tab, why) {
-    if (this.tab !== tab) return;
-    const back = this.backTo;
-    this.tab = null; this.backTo = null;
+  async lost(s, why) {
+    const { targetId } = s.tab, back = s.backTo;
+    this.gone = [...this.justGone(), this.entry(s)];
+    s.detach();
     this.announce();
     try {
       await sleep(150);
       const pages = await this.pages();
-      const closed = !pages.some((t) => t.targetId === tab.targetId);
+      const closed = !pages.some((t) => t.targetId === targetId);
       if (closed) why = 'That tab was closed.';
-      if (!this.tab && closed && back && pages.some((t) => t.targetId === back)) return await this.attach(back);
+      if (!s.tab && !s.attaching && closed && back && pages.some((t) => t.targetId === back) && !this.screenOf(back)) return await s.attach(back);
     } catch {}
-    if (!this.tab) await this.showTabs(why).catch(() => {});
+    // It has another tab by now, or is about to.
+    if (s.tab || s.attaching || !this.screens.includes(s)) return;
+    await this.leave(s);
+    if (!this.here && !this.offline) await this.showTabs(why).catch(() => {});
+    else if (this.here) this.note(why);
   }
 
-  /**
-   * Asks Chrome where the page is in its tab's history: whether there is one to go back to, or
-   * forward. `first`: the page was there before this looked, so the history also says if it is
-   * the answer to a form.
-   */
-  async refreshHistory(tab = this.tab, first = false) {
-    if (!tab?.sid) return;
-    try {
-      const h = await this.cdp.send('Page.getNavigationHistory', {}, tab.sid);
-      if (this.tab !== tab) return;
-      if (first && tab.posted === null && h.entries[h.currentIndex]?.transitionType === 'form_submit') this.setPosted(true);
-      const back = h.currentIndex > 0, fwd = h.currentIndex < h.entries.length - 1;
-      if (back !== this.hist.back || fwd !== this.hist.fwd) { this.hist = { back, fwd }; this.drawBar(); }
-    } catch {}
+  /** The person says they did what an agent asked in that tab; or (`done` false) it is not needed any more. */
+  answered(s, done = true) {
+    const id = s.ask?.of ?? s.tab?.targetId;
+    if (id) { if (done) doneNeed(id); else writeNeed(id, null); }
+    s.ask = null;
+    this.changed(s);
   }
 
-  /** Reads the tab's title and address again: Chrome doesn't announce every change of them. */
-  async refreshInfo() {
-    const tab = this.tab;
-    if (!tab || this.mode !== 'page') return;
-    try {
-      const { targetInfo: t } = await this.cdp.send('Target.getTargetInfo', { targetId: tab.targetId });
-      if (this.tab === tab && (t.title !== tab.title || t.url !== tab.url)) { tab.title = t.title; tab.url = t.url; this.lastTab = { targetId: tab.targetId, url: tab.url }; this.drawBar(); }
-    } catch {}
-    await this.refreshView(tab);
-  }
+  // ------------------------------------------------------------------ agents
 
-  /**
-   * Works out how many CSS pixels the page shows across and down: a mouse event goes to the page
-   * in those. It is the size this pane gave the page, in points, divided by Chrome's zoom of the
-   * page (without that a click on a page at 80% lands at 80% of the way across). The size a
-   * frame says it has is no use here: it is in points for some frames and in pixels for others.
-   */
-  async refreshView(tab = this.tab) {
-    if (!tab?.sid) return;
-    let css = null;
-    try {
-      const m = await this.cdp.send('Page.getLayoutMetrics', {}, tab.sid);
-      css = m.cssVisualViewport;
-      const zoom = css?.zoom || (css?.clientWidth && m.visualViewport?.clientWidth ? m.visualViewport.clientWidth / css.clientWidth : 0);
-      if (zoom > 0.1 && zoom < 10) tab.zoom = zoom;
-    } catch {}
-    // Mirroring Chrome's own size, the page has the size Chrome's window gives it.
-    const view = tab.points ? { w: tab.points.w / tab.zoom, h: tab.points.h / tab.zoom }
-      : css?.clientWidth ? { w: css.clientWidth, h: css.clientHeight } : tab.view;
-    if (view && (view.w !== tab.view?.w || view.h !== tab.view?.h)) this.debug?.('view', Math.round(view.w), Math.round(view.h), 'zoom', tab.zoom);
-    tab.view = view;
-  }
-
-  /** Tells agents which tab this pane shows (none while it shows the list of tabs), and the dialog its page stopped at. */
+  /** Tells agents which tabs this pane shows (none while it shows the list of tabs), which is whose, and the dialog a page stopped at. */
   announce() {
+    const id = (s) => s?.tab?.targetId ?? null, main = this.work?.tab ? this.work : this.here;
     // `at` is when this pane last took a tab: a dialog opening must not make it "the latest".
-    const extra = {
-      ...this.where,
-      ...(this.session ? { session: this.session } : {}),
-      ...(this.bridgeState !== 'ready' ? { state: this.bridgeState } : {}),
-    };
-    try { registerPane(this.tab?.targetId ?? null, extra, this.tab ? this.dialog : null, this.shownAt ?? this.startedAt, Boolean(this.tab?.posted)); } catch {}
-    this.readAgent();
+    try {
+      registerPane(id(main), {
+        ...this.where, ...(this.session ? { session: this.session } : {}), ...(this.bridgeState !== 'ready' ? { state: this.bridgeState } : {}),
+        tabs: this.screens.filter((s) => s.tab).map((s) => ({ id: id(s), dialog: s.dialog, posted: Boolean(s.tab.posted), ...(s.backTo ? { backTo: s.backTo } : {}) })),
+        // null: that agent's tab is not in the pane any more.
+        owners: Object.fromEntries([...this.owners].map(([by, s]) => [by, id(s)])),
+      }, main?.tab ? main.dialog : null, main?.shownAt || this.startedAt, Boolean(main?.tab?.posted));
+    } catch {}
   }
 
-  /** An agent's answer to the page's dialog, which it leaves for this viewer to give. */
+  /** What agents, and the controls a multiplexer draws, ask of this viewer. */
   readAsk() {
     for (const a of takeActs()) { try { this.act(a.act, a.arg); } catch {} }
-    const tab = this.tab;
     // Asked of this pane itself while it shows no tab: open that address.
     const mine = readAsk(`pane-${process.pid}`);
     if (mine) {
       writeAsk(`pane-${process.pid}`, null);
       const url = typeof mine.open === 'string' && Date.now() - mine.at < 15000 ? normalizeUrl(mine.open) : null;
-      if (url && /^(https?:|about:blank$)/i.test(url) && !tab && this.cdp?.state === 'ready') {
-        this.createTab(url).then((r) => this.attach(r.targetId)).catch((e) => this.say(e.message));
+      if (url && /^(https?:|file:|about:blank$)/i.test(url) && !this.tab) {
+        if (this.ready && this.bridgeState === 'ready') this.open(url).catch((e) => this.say(e.message));
+        else { this.wanted = { url, at: Date.now() }; this.reconnect(); }
       }
     }
-    if (!tab) return;
-    const ask = readAsk(tab.targetId);
-    if (!ask) return;
-    writeAsk(tab.targetId, null);
-    if (!ask.dialog || !this.dialog || Date.now() - ask.at > 10000) return;
-    const text = typeof ask.dialog.text === 'string' ? { promptText: ask.dialog.text } : {};
-    this.cdp.send('Page.handleJavaScriptDialog', { accept: Boolean(ask.dialog.accept), ...text }, tab.sid).catch(() => {});
-  }
-
-  /** Shows in the bar, and to Herdr, that an agent is acting on this tab: for 5 s after its last call. */
-  readAgent() {
-    this.readAsk();
-    clearTimeout(this.agentTimer);
-    const note = this.tab ? readNote(this.tab.targetId) : null;
-    const left = note ? 5000 - (Date.now() - note.at) : 0;
-    const now = left > 0 ? oneLine(note.text) : null;
-    if (left > 0) this.agentTimer = setTimeout(() => this.readAgent(), left + 20);
-    if (now === this.agent) return;
-    this.agent = now;
-    // Only the bar says so. Herdr is never told the pane is working: when a program's turn ends,
-    // Herdr reads a full-screen one by turning the mouse wheel in it and then sends every screen
-    // the pane's text again, which scrolls the page and takes its picture away.
-    if (this.mode === 'page') this.drawBar();
-  }
-
-  async detach() {
-    const sid = this.tab?.sid;
-    this.tab = null;
-    this.geom = null;
-    this.announce();
-    if (sid) await this.cdp.send('Target.detachFromTarget', { sessionId: sid }).catch(() => {});
-  }
-
-  /** Sizes the page to this pane (unless mirroring Chrome's own size) and starts the frames. */
-  async cast() {
-    const sid = this.tab?.sid;
-    if (!sid) return;
-    const seq = ++this.castSeq;
-    const a = this.area();
-    this.castFor = this.sizeKey();
-    try {
-      if (!this.opts.mirror) {
-        // Never more pixels than the pane has: a frame that fits is shown pixel for pixel,
-        // while one a pixel too big would be shrunk, all of it, and blurred.
-        const points = { w: Math.max(160, Math.floor(a.pxW / this.scale)), h: Math.max(120, Math.floor(a.pxH / this.scale)) };
-        await this.cdp.send('Emulation.setDeviceMetricsOverride', { width: points.w, height: points.h, deviceScaleFactor: this.scale, mobile: false }, sid);
-        if (this.tab?.sid === sid) this.tab.points = points;
-      }
-      if (this.castSeq !== seq || this.tab?.sid !== sid) return;
-      await this.refreshView();
-      if (this.castSeq !== seq || this.tab?.sid !== sid) return;
-      clearTimeout(this.restTimer);
-      this.debug?.('cast', a.pxW, a.pxH, this.term.cols, this.term.rows);
-      this.w(this.forget(true));
-      this.lastHash = null;
-      this.prevFrameAt = 0;
-      this.flat = false;
-      this.heavy = false;
-      // A page just opened or resized is shown sharp first; frames shrink once it moves.
-      await this.frames(this.motion < 1 && this.quality === 'fast' ? 'half' : 'full', sid);
-    } catch (e) { if (this.tab?.sid === sid && this.castSeq === seq) this.say(`Chrome refused: ${e.message}`); return; }
-    if (this.castSeq !== seq || this.tab?.sid !== sid) return;
-    // No frame after a moment: Chrome draws only the tab in front of a window it can see.
-    const asked = (this.castAt = Date.now());
-    setTimeout(async () => {
-      if (this.tab?.sid !== sid || this.castAt !== asked || this.lastFrameAt >= asked) return;
-      const r = await this.cdp.send('Runtime.evaluate', { expression: 'document.visibilityState' }, sid).catch(() => null);
-      if (r?.result?.value === 'hidden' && this.tab?.sid === sid) this.setHidden(true);
-    }, 1200);
-  }
-
-  /** (Re)starts Chrome's frames of the tab at the pane's full size, or at the share moving frames use. */
-  frames(res, sid = this.tab?.sid) {
-    const run = async () => {
-      if (!sid || this.tab?.sid !== sid) return;
-      const a = this.area(), m = res === 'half' ? this.motion : 1;
-      this.res = res;
-      this.resAt = Date.now();
-      this.debug?.('frames', res);
-      await this.cdp.send('Page.stopScreencast', {}, sid).catch(() => {});
-      if (this.tab?.sid !== sid) return;
-      await this.cdp.send('Page.startScreencast', { format: 'png', maxWidth: Math.round(a.pxW * m), maxHeight: Math.round(a.pxH * m), everyNthFrame: 1 }, sid);
-    };
-    const next = this.framesLock.then(run, run);
-    this.framesLock = next.catch(() => {});
-    return next;
+    for (const s of this.screens) {
+      const ask = s.tab && readAsk(s.tab.targetId);
+      if (!ask) continue;
+      writeAsk(s.tab.targetId, null);
+      if (!ask.dialog || !s.dialog || Date.now() - ask.at > 10000) continue;
+      const text = typeof ask.dialog.text === 'string' ? { promptText: ask.dialog.text } : {};
+      s.tell('Page.handleJavaScriptDialog', { accept: Boolean(ask.dialog.accept), ...text });
+    }
   }
 
   /**
-   * Changes the size of the frames while the page is shown. Chrome sends a frame at once at the
-   * new size, so going back to full is what shows the sharp picture when the page comes to rest.
-   * (Asking Chrome for a screenshot would do too, but while it takes one of a page whose size is
-   * set here, it changes how the page takes mouse events, and clicks made then are lost.)
+   * What an agent's command asks of the pane itself: a page in a tab `beside` the others, one of
+   * Chrome's own tabs, another of the pane's to act on, or its own taken out. The person's keyboard
+   * stays where it is.
    */
-  setRes(res) {
-    const sid = this.tab?.sid;
-    if (!sid || this.res === res || this.mode !== 'page') return;
-    this.frames(res, sid).catch(() => {});
+  fromAgent(a) {
+    const by = typeof a?.by === 'string' ? a.by : '', s = typeof a?.tab === 'string' ? this.screenOf(a.tab) : null;
+    if (a?.do === 'open') {
+      const url = typeof a.url === 'string' && /^(https?:|file:|about:blank$)/i.test(a.url) ? a.url : null;
+      if (url) this.open(url, { beside: true, focus: false, by }).catch((e) => this.note(e.message));
+    } else if (a?.do === 'use' && s) this.workOn(s, by);
+    else if (a?.do === 'attach' && typeof a.tab === 'string' && this.pageIds.has(a.tab)) {
+      // In place of the agent's own tab, or of the only one; beside the others when they are not its own.
+      const own = this.owners.get(by), into = own ?? (own === undefined && this.screens.length === 1 ? this.here : null);
+      this.show(a.tab, { beside: Boolean(a.beside) || !into, focus: false, by, ...(into ? { into } : {}) }).catch((e) => this.note(e.message));
+    }
+    else if (a?.do === 'leave' && s && this.screens.length > 1) this.leave(s);
   }
 
-  /** Chrome stopped (or started) drawing the tab. The first time after opening it here, it is brought forward. */
-  setHidden(hidden) {
-    if (!this.tab) return;
-    this.hidden = hidden;
-    if (hidden && this.mayFront && this.opts.front !== false) this.front();
-    else if (this.mode === 'page') this.drawBar();
+  /** Shows what agents say of the pane's tabs: what one is doing to it, for 5 s after its last call, and what one asks of the person. */
+  readAgent() {
+    this.readAsk();
+    clearTimeout(this.agentTimer);
+    let soonest = Infinity;
+    for (const s of this.screens) {
+      if (!s.tab) continue;
+      const note = readNote(s.tab.targetId), left = note ? 5000 - (Date.now() - note.at) : 0;
+      const agent = left > 0 ? oneLine(note.text) : null;
+      if (left > 0) soonest = Math.min(soonest, left);
+      if (note) s.agentAt = Math.max(s.agentAt, note.at);
+      // A window the page opened stands in its place meanwhile (a sign-in): asked there too.
+      const of = [s.tab.targetId, s.backTo].find((id) => id && readNeed(id)), ask = of ? readNeed(of) : null;
+      // The agent goes on after the person was at it, and no longer waits for them: it has what it needed.
+      if (ask && agent && !(ask.waits > Date.now()) && s.usedAt > ask.at && note.at > s.usedAt) { s.agent = agent; s.ask = { of }; this.answered(s, false); continue; }
+      if (agent === s.agent && ask?.at === s.ask?.at) continue;
+      s.agent = agent;
+      s.ask = ask && { text: oneLine(ask.text), at: ask.at, asked: Boolean(ask.asked), of };
+      this.changed(s);
+    }
+    if (soonest < Infinity) this.agentTimer = setTimeout(() => this.readAgent(), soonest + 20);
   }
 
-  /** Makes the tab the one in front in Chrome, which is what makes Chrome draw it. */
-  front() {
-    const sid = this.tab?.sid;
-    if (!sid || Date.now() - (this.frontAt || 0) < 1000) return;
-    this.frontAt = Date.now();
-    this.mayFront = false;
-    this.cdp.send('Page.bringToFront', {}, sid).catch(() => {});
+  /**
+   * Tells the multiplexer whether a tab needs the person: Herdr then marks the pane, and lists
+   * it with the agents that wait for them. It is never told that the pane is working: when a
+   * program's turn ends, Herdr reads a full-screen one by turning the mouse wheel in it and then
+   * sends every screen the pane's text again, which scrolls the page and takes its picture away.
+   */
+  tellStatus() {
+    const now = Date.now();
+    const status = this.screens.some((s) => calls(s.need, s.usedAt, s.agentAt, now)) ? 'blocked' : 'idle';
+    if (status === this.status) return;
+    this.status = status;
+    this.w(`\x1b]7501;state=${status}:app=chrome${ST}`);
   }
 
-  /** Brings this tab to the foreground in real Chrome (for native menus, file pickers, autofill). */
-  popout() {
-    const tab = this.tab;
-    if (!tab || !this.cdp || this.cdp.state !== 'ready') return;
-    this.cdp.send('ChromePane.focusTab', { targetId: tab.targetId, sessionId: tab.sid }, tab.sid).catch(() => {});
-    this.note('Opened in Chrome · switch back here any time');
-  }
+  // ------------------------------------------------------------------ what Chrome says
 
   onEvent(method, p, sid) {
-    const tab = this.tab;
-    if (method.startsWith('Network.')) {
-      // The request for the page itself: its method says whether a reload would send a form again.
-      if (method === 'Network.requestWillBeSent' && tab && sid === tab.sid && p.type === 'Document' && p.frameId === (tab.frameId ?? tab.targetId)) this.setPosted(p.request?.method === 'POST');
+    if (sid) {
+      const s = this.screens.find((x) => x.sid === sid);
+      if (!method.startsWith('Network.') && method !== 'Page.screencastFrame') this.debug?.('chrome', method, method === 'Page.screencastVisibilityChanged' ? p.visible : '');
+      s?.onEvent(method, p);
       return;
     }
-    if (method !== 'Page.screencastFrame') this.debug?.('chrome', method, p.targetInfo && !this.quiet ? { title: p.targetInfo.title, url: p.targetInfo.url.slice(0, 60) } : method === 'Page.screencastVisibilityChanged' ? p.visible : '');
-    if (method === 'Page.screencastFrame') {
-      if (!tab || sid !== tab.sid) return;
-      const now = (this.lastFrameAt = Date.now());
-      if (this.hidden) { this.hidden = false; this.drawBar(); }
-      p.hash = createHash('md5').update(p.data).digest('base64');
-      // The same picture again: nothing to do.
-      if (p.hash === this.lastHash) return void this.cdp.send('Page.screencastFrameAck', { sessionId: p.sessionId }, sid).catch(() => {});
-      // A frame on its own is a small change (a caret, a hover); several in a row are motion.
-      p.isolated = now - this.prevFrameAt > 250;
-      if (p.isolated) { this.runAt = now; this.wholeInRun = 0; }
-      p.gen = ++this.gen;
-      this.prevFrameAt = now;
-      this.lastHash = p.hash;
-      this.frame = p;
-      if (this.adaptive) {
-        // Frames in a row that had to be sent whole are motion (a scroll, a film): ask for small
-        // ones. A row lighting up under the mouse or a letter typed is not: only the cells that
-        // changed are sent, sharp. (Nor right after a change of size, which brings frames by
-        // itself.) Quiet for a moment: back to full size.
-        clearTimeout(this.restTimer);
-        if (!p.isolated && this.res === 'full' && this.wholeInRun >= 2 && now - this.resAt > 400) this.setRes('half');
-        if (this.res === 'half') this.restTimer = setTimeout(() => this.setRes('full'), 350);
-      }
-      if (!this.drawing) this.drawFrames();
-    } else if (method === 'Target.targetInfoChanged') {
-      const t = p.targetInfo;
+    const t = p.targetInfo;
+    this.debug?.('chrome', method, t && !this.quiet ? { title: t.title, url: t.url.slice(0, 60) } : '');
+    if (method === 'Target.targetInfoChanged' || method === 'Target.targetCreated') {
       this.countPage(t.targetId, isPage(t));
-      if (tab && t.targetId === tab.targetId) { tab.title = t.title; tab.url = t.url; this.lastTab = { targetId: tab.targetId, url: tab.url }; this.drawBar(); }
-      if (this.mode === 'tabs') this.refreshTabs();
-    } else if (method === 'Target.targetCreated') {
-      const t = p.targetInfo;
-      this.countPage(t.targetId, isPage(t));
+      if (isPage(t)) this.count(t);
+      this.screenOf(t.targetId)?.named(t);
+      const opener = method === 'Target.targetCreated' && this.mode === 'page' && isPage(t) && t.openerId ? this.screenOf(t.openerId) : null;
       // A link that opens a new tab: follow it.
-      if (tab && this.mode === 'page' && isPage(t) && t.openerId === tab.targetId) this.attach(t.targetId, tab.targetId).catch(() => {});
+      if (opener) opener.attach(t.targetId, t.openerId).catch(() => {});
       else if (this.mode === 'tabs') this.refreshTabs();
     } else if (method === 'Target.targetDestroyed') {
       this.countPage(p.targetId, false);
-      if (tab && p.targetId === tab.targetId) this.lost(tab, 'That tab was closed.');
+      this.news.delete(p.targetId);
+      this.counted.delete(p.targetId);
+      const s = this.screenOf(p.targetId);
+      if (s) this.lost(s, 'That tab was closed.');
       else if (this.mode === 'tabs') this.refreshTabs();
-    } else if (method === 'Target.detachedFromTarget') {
-      if (tab && p.sessionId === tab.sid) this.lost(tab, 'Chrome detached that tab.');
-    } else if ((method === 'Page.frameNavigated' || method === 'Page.loadEventFired' || method === 'Page.navigatedWithinDocument') && tab && sid === tab.sid) {
-      // Another page may be light enough to be sent sharp.
-      if (method === 'Page.frameNavigated' && !p.frame?.parentId && this.heavy) { this.heavy = false; this.setRes(this.quality === 'fast' && this.motion < 1 ? 'half' : 'full'); }
-      if (method === 'Page.loadEventFired') this.setLoading(false);
-      this.refreshInfo();
-      this.refreshHistory(tab);
-    } else if ((method === 'Page.frameStartedLoading' || method === 'Page.frameStoppedLoading') && tab && sid === tab.sid) {
-      // The page's own frame, not one inside it: its reload button is a stop button meanwhile.
-      if (p.frameId === (tab.frameId ?? tab.targetId)) this.setLoading(method === 'Page.frameStartedLoading');
-    } else if (method === 'Page.screencastVisibilityChanged' && tab && sid === tab.sid) {
-      this.setHidden(!p.visible);
-    } else if (method === 'Page.javascriptDialogOpening' && tab && sid === tab.sid) {
-      this.dialog = { type: p.type, message: p.message };
-      this.announce();
-      this.drawBar();
-    } else if (method === 'Page.javascriptDialogClosed' && tab && sid === tab.sid) {
-      this.dialog = null;
-      this.announce();
-      this.drawBar();
+    } else if (method === 'Target.targetCrashed') this.screenOf(p.targetId)?.crashed();
+    else if (method === 'Target.detachedFromTarget') {
+      const s = this.screens.find((x) => x.sid === p.sessionId);
+      if (s) this.lost(s, 'Chrome detached that tab.');
     }
-  }
-
-  setLoading(loading) {
-    if (this.loading === loading) return;
-    this.loading = loading;
-    if (this.mode === 'page') this.drawBar();
   }
 
   /** Keeps the count of Chrome's tabs, which the bar shows. */
@@ -736,14 +710,83 @@ export class Viewer {
     if (this.mode === 'page') this.drawBar();
   }
 
+  /** Whether a tab's title counts more unread things than before, while the person looks at another. */
+  count({ targetId, title }) {
+    const n = unread(title), was = this.counted.get(targetId), had = this.news.has(targetId);
+    this.counted.set(targetId, n);
+    if (n > (was ?? n) && !(this.mode === 'page' && targetId === this.tab?.targetId)) this.news.add(targetId);
+    else if (n < (was ?? 0)) this.news.delete(targetId);
+    if (this.news.has(targetId) === had || this.mode !== 'page') return;
+    this.drawBar();
+    this.drawTitles();
+  }
+
   // ------------------------------------------------------------------ drawing
 
+  /**
+   * Gives every tab on show its place, and draws the pane anew: the bar, a line over each tab
+   * that says which one it is, and the pages. `but`: that one asks for its frames itself.
+   */
+  arrange(but = null) {
+    if (this.mode !== 'page' || !this.here) return;
+    const on = this.zoom ? [this.here] : this.screens, area = this.area(), { cellW, cellH } = this.term;
+    this.titled = this.wantsTitles();
+    const boxes = on.length === 1 ? [area] : layout(on.length, area, cellW, cellH);
+    this.w(`\x1b[?2026h${WIPE}`);
+    this.titles = [];
+    for (const s of this.screens) {
+      s.wiped();
+      const b = boxes[on.indexOf(s)];
+      if (!b) { s.rest(); continue; }
+      const line = this.titled ? 1 : 0;
+      s.box = { col0: b.col0, row0: b.row0 + line, cols: b.cols, rows: Math.max(1, b.rows - line) };
+      if (line) this.titles.push({ row: b.row0, col0: b.col0, cols: b.cols, screen: s, parts: [] });
+    }
+    this.arrangedFor = this.sizeKey();
+    this.drawBar();
+    this.drawTitles();
+    this.w('\x1b[?2026l');
+    for (const s of on) if (s !== but && s.tab) s.cast();
+  }
+
+  /**
+   * Several tabs are told apart by a line over each. What one alone needs the person for is in
+   * the bar: a line of its own, which takes a row from the page, only under controls of a
+   * multiplexer that do not say it.
+   */
+  wantsTitles() { return this.screens.length > 1 || Boolean(this.hosted && !this.hostNeeds && (this.here?.ask || this.here?.crashedAt)); }
+
+  /** Something the pane says of that tab is not as it was. */
+  changed(s) {
+    if (this.mode !== 'page') return;
+    if (this.here && this.wantsTitles() !== this.titled) return this.arrange();
+    if (s === this.here || s.calling || !s.need) this.drawBar();
+    this.drawTitles();
+    this.tellStatus();
+  }
+
+  /** What the line over a tab says of it. */
+  titleState(s) {
+    const t = s.tab;
+    return { n: this.screens.indexOf(s) + 1, title: t?.title ?? '', url: t?.url ?? '', here: s === this.here, need: s.need, unseen: s.calling,
+      news: Boolean(t && this.news.has(t.targetId)), agent: s.agent, loading: s.loading, many: this.screens.length > 1 };
+  }
+
+  drawTitles() {
+    if (this.mode !== 'page') return;
+    for (const t of this.titles) {
+      t.parts = this.zoom ? stripParts(this.screens.map((s) => this.titleState(s)), t.cols) : titleParts(this.titleState(t.screen), t.cols);
+      const text = `\x1b[${t.row + 1};${t.col0 + 1}H${paint(t.parts, this.look)}`;
+      if (text !== t.text) this.w((t.text = text));
+    }
+  }
+
   draw() {
-    if (this.mode === 'page') return this.drawBar();
-    clearTimeout(this.restTimer);
+    if (this.mode === 'page') return this.arrange();
+    for (const s of this.screens) { s.rest(); s.wiped(); }
+    this.titles = [];
     // Between these two marks a terminal that knows them shows nothing half-drawn.
-    this.w(`\x1b[?2026h${this.forget()}\x1b[0m\x1b[2J`);
-    this.geom = null;
+    this.w(`\x1b[?2026h${WIPE}`);
     this.drawBar();
     if (this.mode === 'message') {
       const lines = String(this.message).split('\n');
@@ -757,14 +800,20 @@ export class Viewer {
 
   /** What the bar says, whoever draws it: this viewer (bar.mjs) or the multiplexer's own controls. */
   barState() {
-    const tab = this.mode === 'page' ? this.tab : null;
+    const s = this.mode === 'page' && this.tab ? this.here : null, tab = s?.tab;
     const closing = this.mode === 'tabs' && this.closing ? this.tabs.find((x) => x.targetId === this.closing) : null;
+    const many = this.screens.length > 1;
     return {
       mode: this.mode === 'page' && !tab ? 'message' : this.mode,
-      url: tab?.url ?? '', title: tab?.title ?? '', loading: Boolean(tab && this.loading), back: this.hist.back, fwd: this.hist.fwd, tabs: this.pageIds.size,
-      agent: tab ? this.agent : null, dialog: this.dialog, resend: Boolean(tab && this.resend), hidden: Boolean(tab && this.hidden), notice: tab ? this.notice : null,
+      url: tab?.url ?? '', title: tab?.title ?? '', loading: Boolean(s?.loading), back: Boolean(s?.hist.back), fwd: Boolean(s?.hist.fwd), tabs: this.pageIds.size,
+      agent: s?.agent ?? null, dialog: s?.dialog ? { type: s.dialog.type, message: s.dialog.message } : null, resend: Boolean(s?.resend), hidden: Boolean(s?.hidden), notice: s ? this.notice : null,
       closing: this.mode === 'tabs' && this.closing ? closing?.title || closing?.url || 'this tab' : null,
       edit: this.edit, hot: this.hot,
+      // Of the tabs the bar is not about: how many need the person, how many have something new.
+      needs: this.screens.filter((x) => x !== this.here && x.calling).length,
+      news: [...this.news].filter((id) => id !== this.tab?.targetId).length,
+      ...(s?.need ? { need: { kind: s.need.kind, text: oneLine(s.need.text).slice(0, 200), seen: !s.calling } } : {}),
+      ...(many ? { zoom: this.zoom, screens: this.screens.filter((x) => x.tab).map((x) => ({ id: x.tab.targetId, title: oneLine(x.tab.title || x.tab.url).slice(0, 60), here: x === this.here, needs: x.calling })) } : {}),
     };
   }
 
@@ -772,7 +821,11 @@ export class Viewer {
     const state = this.barState();
     this.parts = this.term.bar ? barParts(state, this.term.cols) : [];
     if (this.term.bar) this.w(`\x1b[1;1H${paint(this.parts, this.look, this.hot)}`);
-    if (this.mode === 'page' && this.tab) this.w(`\x1b]2;${oneLine(this.tab.title || this.tab.url || 'Chrome').slice(0, 120)}${ST}`);
+    if (this.mode === 'page' && this.tab) {
+      const more = this.screens.length > 1 ? ` (+${this.screens.length - 1})` : '';
+      const title = `\x1b]2;${oneLine(this.tab.title || this.tab.url || 'Chrome').slice(0, 120)}${more}${ST}`;
+      if (title !== this.titleSaid) this.w((this.titleSaid = title));
+    }
     this.publish(state);
   }
 
@@ -820,7 +873,7 @@ export class Viewer {
   setNative(on) {
     if (on) { this.claimed = Date.now(); if (this.host) setDrawnBy(this.host.id, true); }
     on = Boolean(on) && !this.opts.bar && Boolean(this.host?.publish);
-    if (!on) this.hostTabs = false;
+    if (!on) this.hostTabs = this.hostNeeds = false;
     if (on === this.hosted) return this.publish();
     const shown = this.term.bar;
     this.hosted = on;
@@ -828,27 +881,47 @@ export class Viewer {
     if (on && this.mode === 'page') this.edit = null;
     if (this.term.bar === shown) return this.publish();
     // The page has one row more, or one less: everything is drawn again at its new size.
-    this.w(`${this.forget()}\x1b[0m\x1b[2J`);
-    this.geom = null;
     this.draw();
-    this.cast();
   }
 
   /**
    * One action of the bar: a click on it, the key that stands for it, or what the multiplexer's
-   * own controls ask (chrome-pane bar <terminal> <action> [value]).
+   * own controls ask (chrome-pane bar <terminal> <action> [value]). `on`: the tab it is for,
+   * when it is a button of the line over one; else the one with the keyboard.
    */
-  act(name, arg = null) {
-    const tab = this.tab, page = this.mode === 'page' && tab ? tab : null;
-    const ready = this.cdp && this.cdp.state === 'ready';
+  act(name, arg = null, on = null) {
+    const s = this.mode === 'page' ? on ?? this.here : null, page = s?.tab ?? null;
     // "on tabs": the multiplexer also has a list of tabs of its own, to show in place of this one's.
-    if (name === 'native') { this.hostTabs = arg === 'on tabs'; return this.setNative(arg === 'on' || arg === 'on tabs'); }
-    if (!ready) return;
-    if (name === 'back' || name === 'forward') { if (page) this.history(name === 'back' ? -1 : 1); }
-    else if (name === 'reload') { if (page) this.reload(); }
-    else if (name === 'stop') { if (page) this.cdp.send('Page.stopLoading', {}, page.sid).catch(() => {}); }
-    else if (name === 'front') this.front();
-    else if (name === 'popout') this.popout();
+    // "needs": and it says what a tab needs the person for.
+    if (name === 'native') {
+      const [on, ...can] = String(arg ?? '').split(' ');
+      this.hostTabs = on === 'on' && can.includes('tabs');
+      this.hostNeeds = on === 'on' && can.includes('needs');
+      return this.setNative(on === 'on');
+    }
+    if (name === 'connect') return void this.reconnect();
+    if (this.cdp?.state !== 'ready') return;
+    if (name === 'agent') return this.fromAgent(arg);
+    // "focus 2", as a button says it, or with the number as its value.
+    const [verb, n] = name.split(' ');
+    if (n !== undefined) { name = verb; arg = n; }
+    if (page) this.touched(s);
+    if (name === 'back' || name === 'forward') { if (page) s.history(name === 'back' ? -1 : 1); }
+    else if (name === 'reload') {
+      // The bar, where it asks before a form is sent again, is about the tab with the keyboard.
+      if (page) { if (s !== this.here) this.focus(s); s.reload(); }
+    }
+    else if (name === 'stop') s?.tell('Page.stopLoading');
+    else if (name === 'front') s?.front();
+    else if (name === 'popout') this.popout(s);
+    else if (name === 'focus') {
+      // One of the pane's tabs: the one whose line was clicked, or by its place or its id.
+      const to = on ?? this.screens[Number(arg)] ?? this.screenOf(arg);
+      if (to?.tab) { this.touched(to); this.focus(to); }
+    } else if (name === 'next') { if (this.screens.length > 1) { this.next(); this.touched(this.here); } }
+    else if (name === 'zoom') { if (this.screens.length > 1) this.setZoom(!this.zoom, on ?? this.here); }
+    else if (name === 'leave') { const x = typeof arg === 'string' ? this.screenOf(arg) : s; if (x && this.screens.length > 1) this.leave(x); }
+    else if (name === 'need-done') { if (s) this.answered(s); }
     else if (name === 'address') {
       if (!page) return;
       // The multiplexer's own field takes the typing: it is told that it was asked for.
@@ -856,17 +929,17 @@ export class Viewer {
       this.edit = editOf(page.url); this.newTab = false; this.drawBar();
     } else if (name === 'go') {
       const url = typeof arg === 'string' ? normalizeUrl(arg) : null;
-      if (page && url) { this.resend = false; this.cdp.send('Page.navigate', { url }, page.sid).catch(() => {}); }
+      if (page && url) { s.resend = false; s.tell('Page.navigate', { url }); }
     } else if (name === 'tabs') {
       if (this.mode === 'tabs') this.backToPage();
       // The multiplexer's own list: it is told that it was asked for.
       else if (page && this.hosted && this.hostTabs) { this.pickN++; this.publish(); }
       else this.showTabs().catch(() => {});
-    } else if (name === 'show') {
-      // One of Chrome's tabs, by its id (chrome-pane tabs --json): shown here in place of this one.
+    } else if (name === 'show' || name === 'beside') {
+      // One of Chrome's tabs, by its id (chrome-pane tabs --json): shown here in place of the
+      // one with the keyboard, or beside the tabs there are.
       if (typeof arg !== 'string' || !this.pageIds.has(arg)) return;
-      if (arg === tab?.targetId) { if (this.mode === 'tabs') this.backToPage(); return; }
-      this.attach(arg).catch((e) => this.showTabs(e.message).catch(() => {}));
+      this.pick(arg, name === 'beside');
     } else if (name === 'close-tab') {
       // Closed in the person's real Chrome, with whatever was unsaved in it: whoever asks has asked them.
       if (typeof arg === 'string' && this.pageIds.has(arg)) this.cdp.send('Target.closeTarget', { targetId: arg }).catch(() => {});
@@ -874,15 +947,13 @@ export class Viewer {
       // A new tab, shown here: at that address, or empty with the address field ready to be typed in.
       const url = typeof arg === 'string' && arg.trim() ? normalizeUrl(arg) : 'about:blank';
       if (!url) return;
-      this.createTab(url).then((r) => this.attach(r.targetId))
-        .then(() => { if (url === 'about:blank') this.act('address'); }).catch((e) => this.say(e.message));
+      this.open(url).then(() => { if (url === 'about:blank') this.act('address'); }).catch((e) => this.say(e.message));
     }
     else if (name === 'page') { if (this.mode === 'tabs') this.backToPage(); }
     else if (name === 'newtab') { if (this.mode === 'tabs') { this.edit = editOf(''); this.newTab = true; this.drawBar(); } }
-    else if (name === 'dialog-ok' || name === 'dialog-cancel') {
-      if (page && this.dialog) this.cdp.send('Page.handleJavaScriptDialog', { accept: name === 'dialog-ok' }, page.sid).catch(() => {});
-    } else if (name === 'resend-yes') { if (page && this.resend) this.reload(); }
-    else if (name === 'resend-no') { if (this.resend) { this.resend = false; this.drawBar(); } }
+    else if (name === 'dialog-ok' || name === 'dialog-cancel') { if (s?.dialog) s.tell('Page.handleJavaScriptDialog', { accept: name === 'dialog-ok' }); }
+    else if (name === 'resend-yes') { if (s?.resend) s.reload(); }
+    else if (name === 'resend-no') s?.dontResend();
     else if (name === 'close-yes' || name === 'close-no') {
       const id = this.closing;
       if (this.mode !== 'tabs' || !id) return;
@@ -892,14 +963,40 @@ export class Viewer {
     } else if (name === 'edit-go' || name === 'edit-cancel') { if (this.edit) this.onEditKey({ type: 'key', name: name === 'edit-go' ? 'Enter' : 'Escape' }); }
   }
 
+  /** Brings a tab to the front in Chrome itself, for what only its own window has: a file picker, its menus, autofill. */
+  popout(s) {
+    if (!s?.tab) return;
+    this.cdp.send('ChromePane.focusTab', { targetId: s.tab.targetId, sessionId: s.sid }, s.sid).catch(() => {});
+    this.note('Opened in Chrome · switch back here any time');
+  }
+
+  /** Shows one of Chrome's tabs that the person picked, or turns to it if the pane has it. */
+  async pick(targetId, beside = false) {
+    try {
+      const s = await this.show(targetId, { beside });
+      this.touched(s);
+      if (this.mode === 'tabs') this.backToPage();
+    } catch (e) {
+      if (this.mode === 'page' && this.here?.tab) this.note(e.message);
+      else await this.showTabs(e.message).catch(() => {});
+    }
+  }
+
+  /** The person clicked or typed in that tab: what it needed them for no longer calls them. */
+  touched(s) {
+    const called = s.calling;
+    s.used();
+    this.link.used();
+    if (called) this.changed(s);
+  }
+
   /** From the list of tabs back to the page that was shown; with none, there is nothing to stay for. */
   backToPage() {
     if (!this.tab) return this.quit();
     this.mode = 'page';
     this.edit = null;
-    this.w('\x1b[2J');
-    this.draw();
-    this.cast();
+    this.looked(this.here);
+    this.arrange();
   }
 
   drawTabs() {
@@ -908,9 +1005,13 @@ export class Viewer {
     const top = Math.max(0, Math.min(this.sel - Math.floor(room / 2), this.tabs.length - room));
     let s = '';
     for (let i = 0; i < room; i++) {
-      const t = this.tabs[top + i];
-      const line = t ? `${t.targetId === this.tab?.targetId ? '●' : ' '} ${t.title || '(untitled)'} — ${t.url}` : '';
-      s += `\x1b[${i + 3};1H${top + i === this.sel && t ? '\x1b[7m' : ''} ${fit(line, cols - 2)} \x1b[0m`;
+      const t = this.tabs[top + i], at = t ? this.screens.findIndex((x) => x.tab?.targetId === t.targetId) : -1, x = this.screens[at];
+      // ! needs the person, • has news; ● is the page shown, or its number when several are.
+      const mark = !t ? '' : x?.calling ? '!' : this.news.has(t.targetId) ? '•' : ' ';
+      const place = at < 0 ? ' ' : this.screens.length > 1 ? String(at + 1) : '●';
+      const line = t ? `${mark}${place} ${t.title || '(untitled)'} — ${x?.calling ? oneLine(x.need.text) : t.url}` : '';
+      const style = !t ? '' : top + i === this.sel ? '\x1b[7m' : x?.calling ? `\x1b[${this.look.alert}m` : '';
+      s += `\x1b[${i + 3};1H${style} ${fit(line, cols - 2)} \x1b[0m`;
     }
     if (!this.tabs.length) s += `\x1b[3;3H${fit(this.message || 'Chrome has no tabs. Press n for a new one.', cols - 4)}`;
     else if (this.message) s += `\x1b[2;3H${fit(this.message, cols - 4)}`;
@@ -918,276 +1019,14 @@ export class Viewer {
     this.w(s);
   }
 
-  async drawFrames() {
-    this.drawing = true;
-    try {
-      while (this.frame) {
-        const p = this.frame, sid = this.tab?.sid;
-        this.frame = null;
-        if (!sid) break;
-        if (this.mode === 'page') {
-          const held = this.cache.get(p.hash);
-          if (held && this.geom) {
-            // The terminal already has exactly this picture: show it again, for a few bytes.
-            this.debug?.('frame', 'held', p.gen);
-            this.raw = null;
-            this.shownAs = `,c=${this.geom.c},r=${this.geom.r}`;
-            // q=1: a screen that no longer has it says so (onGfx), and the page is sent again.
-            await this.write(`\x1b[${this.geom.row0 + 1};${this.geom.col0 + 1}H\x1b_Ga=p,i=${held},p=1,q=1,C=1${this.shownAs}${ST}${this.retire(held)}${this.dropTiles()}`);
-            await this.settle();
-          } else {
-            const wait = Math.max(this.lastDraw + this.minFrameMs, this.nextAt) - Date.now();
-            if (wait > 0) await sleep(wait);
-            if (this.tab?.sid !== sid || this.mode !== 'page') continue;
-            // A newer frame came while this one waited its turn: that one is the one to show.
-            if (this.frame) { this.cdp.send('Page.screencastFrameAck', { sessionId: p.sessionId }, sid).catch(() => {}); continue; }
-            const res = this.res;
-            // More than Herdr keeps for a screen that is behind (BIG): on another computer it would
-            // never be seen. The page then stays at the size moving frames have.
-            if (res === 'full' && p.data.length > BIG && this.far && !this.heavy && this.quality !== 'sharp') {
-              this.debug?.('heavy', `${Math.round(p.data.length / 1024)}KB`);
-              this.heavy = true;
-              this.setRes('half');
-              this.cdp.send('Page.screencastFrameAck', { sessionId: p.sessionId }, sid).catch(() => {});
-              continue;
-            }
-            this.lastDraw = Date.now();
-            const id = await this.drawFrame(p, res);
-            await this.settle();
-            // Chrome's window is on a screen of one pixel a point: asked for full size, it has no
-            // more to send than at half size, so there is nothing to switch between.
-            if (res === 'full' && this.motion < 1 && this.drawnW && this.drawnW <= this.area().pxW * this.motion * 1.1) this.flat = true;
-            // A full-size frame on its own is the page at rest, which tends to come back (a caret
-            // blinks between two pictures): the terminal keeps the last two.
-            if (id && !this.raw && res === 'full' && p.isolated && this.motion < 1) this.keep(p.hash, id);
-          }
-        }
-        // A page that never rests is asked about between its frames.
-        if (Date.now() - this.checkedAt > 2000) this.check();
-        // Chrome sends the next frame only once this one is acknowledged: the pace follows the terminal.
-        this.cdp.send('Page.screencastFrameAck', { sessionId: p.sessionId }, sid).catch(() => {});
-      }
-    } finally { this.drawing = false; }
-  }
-
-  /** A question every screen showing this pane answers once it has drawn all that was written before it. */
-  question() {
-    const id = PROBE + (this.probe = (this.probe % 1000) + 1);
-    this.asked.set(id, 0);
-    if (this.asked.size > 8) this.asked.delete(this.asked.keys().next().value);
-    return `\x1b_Ga=q,i=${id},s=1,v=1,t=d,f=24;AAAA${ST}`;
-  }
-
-  /**
-   * Waits until every screen showing this pane has drawn what was just written, so that no
-   * screen is ever sent more than it has taken. Herdr keeps a few megabytes for a screen that
-   * is behind (the app on another computer, over a slow link) and then drops them all, sending
-   * that screen the pane's text again without its pictures: a page gone black under its bar.
-   * A terminal that answers nothing is paced by the clock instead (sent()).
-   */
-  settle() {
-    const bytes = this.unsettled;
-    this.unsettled = 0;
-    const ask = this.question(), id = PROBE + this.probe, at = Date.now();
-    this.w(ask);
-    if (!this.viewers) return Promise.resolve();
-    return new Promise((resolve) => {
-      const done = (why) => {
-        const late = why === 'late';
-        clearTimeout(timer);
-        this.settling = null;
-        const ms = Date.now() - at;
-        if (why === 'lost') {
-          // The question went with the pictures: nobody will answer it.
-        } else if (late) {
-          // A screen went away, or is too far behind to answer in time: go on without it, but
-          // for a while no faster than it was taking pictures, or it would never catch up.
-          this.viewers = this.asked.get(id) ?? 0;
-          this.carefulUntil = Date.now() + 20000;
-          if (bytes > BIG && this.quality !== 'sharp' && !this.heavy) { this.heavy = true; this.setRes('half'); }
-        } else if (bytes > 200000) this.speed = bytes / Math.max(1, ms);
-        this.debug?.('settled', `${Math.round(bytes / 1024)}KB`, `${ms} ms`, why ?? '', `${this.viewers} screens`);
-        resolve();
-      };
-      // As long as the slowest screen would take it and two megabytes it may still have to
-      // draw (a link of 300 KB a second, when no picture has been timed yet), within reason.
-      const timer = setTimeout(() => done('late'), Math.min(15000, Math.max(2000, (bytes + 2e6) / (this.speed || 300))));
-      this.settling = { id, done };
-    });
-  }
-
   /** A screen's answer to a picture command: to a question, or that it does not have the picture it was told to show. */
   onGfx(ev) {
-    if (this.asked.has(ev.id)) {
-      const n = this.asked.get(ev.id) + 1;
-      this.asked.set(ev.id, n);
-      // One more screen than was counted on (it has just connected, or was behind): how fast it
-      // takes pictures is not known yet.
-      if (n > this.viewers) { this.viewers = n; this.speed = 0; this.carefulUntil = 0; }
-      if (this.settling?.id === ev.id && n >= this.viewers) this.settling.done();
-    } else if (!ev.ok && ev.id && ev.id === this.shown) this.repaint();
+    if (this.link.answered(ev.id) || ev.ok || !ev.id) return;
+    this.screens.find((s) => s.shown === ev.id)?.repaint();
   }
 
-  /**
-   * Asks the screens to show the picture they have again, which changes nothing on one that has
-   * it; one that does not answers so. Herdr sends a screen the pane's text without its pictures
-   * when it connects, comes back, or fell too far behind.
-   */
-  check() {
-    if (this.mode !== 'page' || !this.tab || !this.shown || !this.geom) return;
-    const now = Date.now();
-    if (now - this.lostAt < this.lostWait) return;
-    this.checkedAt = now;
-    this.debug?.('check', this.shown);
-    this.w(`\x1b[${this.geom.row0 + 1};${this.geom.col0 + 1}H\x1b_Ga=p,i=${this.shown},p=1,q=1,C=1${this.shownAs}${ST}`);
-  }
-
-  /** A screen does not have the picture: the page is sent again, whole. Less and less often if it keeps happening. */
-  repaint() {
-    const now = Date.now();
-    this.lostWait = now - this.lostAt < 30000 ? Math.min(60000, Math.max(3000, this.lostWait * 2)) : 0;
-    this.lostAt = now;
-    this.debug?.('repaint', this.shown);
-    this.settling?.done('lost');
-    // The screens that have the picture keep it until the new one is over it.
-    this.w(this.forget(true));
-    this.lastHash = null;
-    if (this.tab?.sid && this.mode === 'page') this.frames(this.res).catch(() => {});
-  }
-
-  /** Remembers that the terminal holds image `id` for the frame with this hash; the oldest of three goes. */
-  keep(hash, id) {
-    this.cache.set(hash, id);
-    while (this.cache.size > 2) {
-      const [first, old] = this.cache.entries().next().value;
-      this.cache.delete(first);
-      if (old !== this.shown) this.w(`\x1b_Ga=d,d=I,i=${old},q=2${ST}`);
-    }
-  }
-
-  write(s) { return new Promise((resolve) => this.out.write(s, resolve)); }
-
-  /** Takes the picture that was on screen away, keeping its data if it may be shown again. */
-  retire(next) {
-    const old = this.shown;
-    this.shown = next;
-    if (!old || old === next) return '';
-    const kept = [...this.cache.values()].includes(old);
-    return `\x1b_Ga=d,d=${kept ? 'i' : 'I'},i=${old},q=2${ST}`;
-  }
-
-  /** Frees the pictures the terminal holds: all of them, or all but the one on screen. */
-  forget(keepShown = false) {
-    let s = this.dropTiles();
-    this.raw = null;
-    for (const id of this.cache.values()) if (!(keepShown && id === this.shown)) s += `\x1b_Ga=d,d=I,i=${id},q=2${ST}`;
-    this.cache.clear();
-    if (!keepShown) { s += `\x1b_Ga=d,d=A,q=2${ST}`; this.shown = 0; }
-    return s;
-  }
-
-  /** Sends a PNG and shows it in the area under the bar. Resolves to its image id. */
-  /**
-   * Shows a frame: only the cells that differ from what is on screen when those are few, the
-   * whole picture otherwise. Resolves to the id of the big picture on screen.
-   */
-  async drawFrame(p, kind) {
-    const size = pngSize(p.data);
-    if (!size) return 0;
-    const g = place(size, this.term);
-    // A picture shown pixel for pixel: a part of it then covers its cells exactly.
-    const cw = this.term.cellW, ch = this.term.cellH;
-    const raw = this.tiling && this.native(size) ? decodePng(p.data) : null;
-    const was = this.raw;
-    this.raw = raw;
-    if (raw && was && this.shown && this.geom && this.geom.c === g.c && this.geom.r === g.r && this.tiles.length < 60) {
-      const diff = changedCells(was, raw, cw, ch);
-      if (diff && diff.share <= 0.4) {
-        let s = '', bytes = 0;
-        for (const r of diff.rects) {
-          // The last column and row of cells may hold less picture than a cell has pixels.
-          const x = r.c0 * cw, y = r.r0 * ch, w = Math.min((r.c1 - r.c0) * cw, raw.w - x), h = Math.min((r.r1 - r.r0) * ch, raw.h - y);
-          const data = encodePng(raw, x, y, w, h).toString('base64');
-          const id = (this.nextImage = (this.nextImage % 4000000) + 1);
-          const cells = w === (r.c1 - r.c0) * cw && h === (r.r1 - r.r0) * ch ? `c=${r.c1 - r.c0},r=${r.r1 - r.r0},` : '';
-          s += `\x1b[${g.row0 + r.r0 + 1};${g.col0 + r.c0 + 1}H${this.image(`a=T,f=100,i=${id},p=1,q=2,C=1,${cells}z=${++this.z}`, data)}`;
-          // A part laid over an older part hides it for good: the terminal need not keep that one.
-          this.tiles = this.tiles.filter((t) => {
-            if (t.c0 < r.c0 || t.c1 > r.c1 || t.r0 < r.r0 || t.r1 > r.r1) return true;
-            s += `\x1b_Ga=d,d=I,i=${t.id},q=2${ST}`;
-            return false;
-          });
-          this.tiles.push({ id, ...r });
-          bytes += data.length;
-        }
-        const t0 = Date.now();
-        if (s) await this.write(s);
-        this.sent(bytes);
-        this.debug?.('frame', 'part', `${diff.rects.length} of ${Math.round(diff.share * 100)}%`, `${Math.round(bytes / 1024)}KB`, `written in ${Date.now() - t0} ms`, `${this.tiles.length} held`);
-        return this.shown;
-      }
-    }
-    this.wholeInRun++;
-    return this.drawImage(p.data, p.metadata, kind);
-  }
-
-  /**
-   * Is a frame of this size one picture pixel a pane pixel? It is when it has the size the
-   * page was given, which is the pane's or a few pixels under it (less than a cell).
-   */
-  native(size) {
-    const a = this.area(), pts = this.tab?.points;
-    return Boolean(pts) && size.w === pts.w * this.scale && size.h === pts.h * this.scale && size.w <= a.pxW && size.h <= a.pxH && a.pxW - size.w < this.term.cellW && a.pxH - size.h < this.term.cellH;
-  }
-
-  /** A picture as the terminal takes it: in pieces of 4096 characters. */
-  image(head, data) {
-    let s = '';
-    for (let i = 0; i < data.length; i += 4096) s += `\x1b_G${i === 0 ? `${head},` : ''}m=${i + 4096 < data.length ? 1 : 0};${data.slice(i, i + 4096)}${ST}`;
-    return s;
-  }
-
-  /** So many characters went to the terminal: the next picture waits for the link to carry them. */
-  sent(bytes) {
-    this.unsettled += bytes;
-    const now = Date.now(), careful = now < this.carefulUntil;
-    this.nextAt = this.viewers && !careful ? 0 : now + bytes / (careful ? Math.min(this.rate, this.speed || 300) : this.rate);
-  }
-
-  /** Takes the parts laid over the big picture away. */
-  dropTiles() {
-    let s = '';
-    for (const t of this.tiles) s += `\x1b_Ga=d,d=I,i=${t.id},q=2${ST}`;
-    this.tiles = [];
-    this.z = 0;
-    return s;
-  }
-
-  async drawImage(data, meta, kind) {
-    const size = pngSize(data);
-    if (!size) return 0;
-    const g = place(size, this.term);
-    const id = (this.nextImage = (this.nextImage % 4000000) + 1);
-    // Pixel for pixel when it can be: fitted to cells it is a pixel short of, it would be stretched.
-    const exact = size.w === g.c * this.term.cellW && size.h === g.r * this.term.cellH;
-    const cells = this.native(size) && !exact ? '' : `,c=${g.c},r=${g.r}`;
-    const head = `a=T,f=100,i=${id},p=1,q=2,C=1${cells}`;
-    let s = `\x1b[${g.row0 + 1};${g.col0 + 1}H`;
-    for (let i = 0; i < data.length; i += 4096) {
-      const more = i + 4096 < data.length ? 1 : 0;
-      s += `\x1b_G${i === 0 ? `${head},` : ''}m=${more};${data.slice(i, i + 4096)}${ST}`;
-    }
-    // The new picture goes over the old one before the old one is dropped: no blank moment.
-    s += this.retire(id) + this.dropTiles();
-    this.geom = g;
-    this.shownAs = cells;
-    this.drawnW = size.w;
-    const t0 = Date.now();
-    await this.write(s);
-    this.sent(data.length);
-    this.debug?.('frame', kind, `${size.w}x${size.h}`, `${Math.round(data.length / 1024)}KB`, `at ${g.row0},${g.col0} ${g.c}x${g.r}`, `written in ${Date.now() - t0} ms`);
-    return id;
-  }
+  /** Someone looks at the pane again after nobody did: the pictures held back since are due. */
+  woke() { for (const s of this.screens) if (s.box) s.again(); }
 
   onResize() {
     this.term.cols = this.out.columns || this.term.cols;
@@ -1196,23 +1035,31 @@ export class Viewer {
     this.debug?.('resize', this.term.cols, this.term.rows);
     clearTimeout(this.resizeTimer);
     // A terminal says it changed size more often than it did: only a new size is a new page size.
-    this.resizeTimer = setTimeout(() => { this.draw(); if (this.mode === 'page' && this.sizeKey() !== this.castFor) this.cast(); }, 120);
+    // One that did not change may still have lost what was on it.
+    this.resizeTimer = setTimeout(() => {
+      if (this.mode !== 'page' || this.sizeKey() !== this.arrangedFor) return this.draw();
+      for (const t of this.titles) t.text = '';
+      this.drawBar();
+      this.drawTitles();
+      for (const s of this.screens) s.check();
+    }, 120);
   }
 
   // ------------------------------------------------------------------ input
 
   onInput(events) {
     for (const ev of events) {
-      try { this.onOne(ev); } catch {}
+      try { this.onOne(ev); } catch (e) { this.debug?.('input failed', e.message); }
     }
     clearTimeout(this.escTimer);
     if (this.parser.pending) this.escTimer = setTimeout(() => this.onInput(this.parser.flush()), 40);
   }
 
   onOne(ev) {
-    this.debug?.('in', this.quiet ? ev.type : ev, this.quiet ? '' : { mode: this.mode, pixelMouse: this.pixelMouse, geom: this.geom });
+    this.debug?.('in', this.quiet ? ev.type : ev, this.quiet ? '' : { mode: this.mode, pixelMouse: this.pixelMouse, geom: this.here?.geom });
     if (ev.type === 'reply') return this.onReply(ev);
     if (ev.type === 'focus') return;
+    this.link.used();
     if (ev.type === 'mouse') return this.onMouse(ev);
     if (ev.type === 'key' && ev.ctrl && ev.name === 'q') return this.quit();
     // Ctrl+C is copy to a page; with no page to give it to, it ends the program as in any terminal.
@@ -1220,27 +1067,25 @@ export class Viewer {
       if (this.mode !== 'page' || !this.tab || this.edit) return this.quit();
       this.note('Ctrl+C copies in the page · Ctrl+Q quits the viewer');
     }
+    if (this.offline && ev.type === 'key' && (ev.name === 'Enter' || ev.name === 'r')) return void this.reconnect();
     if (this.edit) return this.onEditKey(ev);
     if (this.mode === 'tabs') return this.onTabsKey(ev);
-    if (this.mode !== 'page' || !this.tab) {
-      if (ev.type === 'key' && this.reconnecting && (ev.name === 'Enter' || ev.name === 'r')) { this.reconnectDelay = 1000; return void this.connectAndStart(true); }
-      return ev.type === 'key' && (ev.name === 'q' || ev.name === 'Escape') ? this.quit() : undefined;
-    }
-    const sid = this.tab.sid;
-    if (this.hidden) this.front();
-    if (ev.type === 'paste') {
-      if (this.resend) { this.resend = false; this.drawBar(); }
-      return void this.cdp.send('Input.insertText', { text: ev.text }, sid).catch(() => {});
-    }
-    if (this.dialog && (ev.name === 'Enter' || ev.name === 'Escape')) return this.act(ev.name === 'Enter' ? 'dialog-ok' : 'dialog-cancel');
-    if (ev.ctrl && ev.name === 'r') return this.reload();
+    if (this.mode !== 'page' || !this.tab) return ev.type === 'key' && (ev.name === 'q' || ev.name === 'Escape') ? this.quit() : undefined;
+    const s = this.here;
+    this.touched(s);
+    if (s.hidden) s.front();
+    if (ev.type === 'paste') { s.dontResend(); return s.tell('Input.insertText', { text: ev.text }); }
+    if (s.dialog && (ev.name === 'Enter' || ev.name === 'Escape')) return this.act(ev.name === 'Enter' ? 'dialog-ok' : 'dialog-cancel');
+    if (ev.ctrl && ev.name === 'r') return s.reload();
     // Any other key is the answer "no" to sending a form again, and nothing more.
-    if (this.resend) { this.resend = false; return this.drawBar(); }
+    if (s.dontResend()) return;
     if (ev.ctrl && ev.name === 'l') return this.act('address');
     if (ev.ctrl && ev.name === 't') return this.act('tabs');
     if (ev.ctrl && ev.name === 'o') return this.act('popout');
+    // With one tab this key is the page's, as it always was.
+    if (ev.ctrl && ev.name === 'n' && this.screens.length > 1) return this.act('next');
     if (ev.alt && (ev.name === 'ArrowLeft' || ev.name === 'ArrowRight')) return void this.altArrow(ev);
-    for (const c of keyCalls(ev)) this.cdp.send(c.method, c.params, sid).catch(() => {});
+    for (const c of keyCalls(ev)) s.tell(c.method, c.params);
   }
 
   onReply(ev) {
@@ -1248,37 +1093,15 @@ export class Viewer {
     if (ev.kind === 'cell' && ev.w >= 3 && ev.h >= 6 && (ev.w !== this.term.cellW || ev.h !== this.term.cellH)) {
       this.term.cellW = ev.w; this.term.cellH = ev.h;
       this.debug?.('cell', ev.w, ev.h);
-      if (!this.measured && this.mode === 'page') this.cast();
+      if (!this.measured && this.mode === 'page') this.arrange();
     } else if (ev.kind === 'mode' && ev.mode === 1016) this.pixelMouse = ev.value === 1 || ev.value === 3;
     else if (ev.kind === 'color') {
       if (String(this.colors[ev.which]) === String(ev.rgb)) return;
       this.colors[ev.which] = ev.rgb;
       this.look = looks(this.colors.fg, this.colors.bg);
-      if (!this.measured) this.drawBar();
+      if (!this.measured) { this.drawBar(); this.drawTitles(); }
     } else if (ev.kind === 'da') this.measured?.();
     else if (ev.kind === 'gfx') this.onGfx(ev);
-  }
-
-  setPosted(posted) {
-    const tab = this.tab;
-    if (!tab || tab.posted === posted) return;
-    tab.posted = posted;
-    if (this.resend) { this.resend = false; this.drawBar(); }
-    this.announce();
-  }
-
-  /**
-   * Reload, for Ctrl+R and the bar's ↻. Chrome reloads the answer to a sent form by sending the
-   * form again: a payment, an order, a message. Its own reload asks first; asked through this
-   * connection it does not, so this asks: the bar says so, and Ctrl+R again does it.
-   */
-  reload() {
-    const tab = this.tab;
-    if (!tab) return;
-    if (tab.posted && !this.resend) { this.resend = true; return this.drawBar(); }
-    this.resend = false;
-    this.drawBar();
-    this.cdp.send('Page.reload', {}, tab.sid).catch(() => {});
   }
 
   /**
@@ -1286,22 +1109,12 @@ export class Viewer {
    * a word, as Option and an arrow do on a Mac, and must not walk out of a half-filled form.
    */
   async altArrow(ev) {
-    const tab = this.tab;
+    const s = this.here, tab = s.tab;
     let typing = false;
     try { typing = (await this.cdp.send('Runtime.evaluate', { expression: TYPING, returnByValue: true }, tab.sid)).result?.value === true; } catch {}
-    if (this.tab !== tab) return;
-    if (!typing) return this.history(ev.name === 'ArrowLeft' ? -1 : 1);
-    for (const c of keyCalls(ev)) this.cdp.send(c.method, c.params, tab.sid).catch(() => {});
-  }
-
-  async history(step) {
-    const sid = this.tab?.sid;
-    if (!sid) return;
-    try {
-      const h = await this.cdp.send('Page.getNavigationHistory', {}, sid);
-      const entry = h.entries[h.currentIndex + step];
-      if (entry) await this.cdp.send('Page.navigateToHistoryEntry', { entryId: entry.id }, sid);
-    } catch {}
+    if (s.tab !== tab) return;
+    if (!typing) return s.history(ev.name === 'ArrowLeft' ? -1 : 1);
+    for (const c of keyCalls(ev)) s.tell(c.method, c.params);
   }
 
   onEditKey(ev) {
@@ -1313,8 +1126,8 @@ export class Viewer {
       const fresh = this.newTab || !this.tab;
       this.edit = null;
       if (!url) return this.tab ? this.drawBar() : void this.showTabs().catch(() => {});
-      if (fresh) return void this.createTab(url).then((r) => this.attach(r.targetId)).catch((e) => this.say(e.message));
-      this.cdp.send('Page.navigate', { url }, this.tab.sid).catch(() => {});
+      if (fresh) return void this.open(url).catch((e) => this.say(e.message));
+      this.here.tell('Page.navigate', { url });
     } else this.edit = editKey(this.edit, ev);
     this.drawBar();
   }
@@ -1327,7 +1140,6 @@ export class Viewer {
     const py = this.pixelMouse ? ev.y : (ev.y - 0.5) * cellH;
     const wheel = (ev.b & 64) !== 0, motion = (ev.b & 32) !== 0, pressed = !ev.release && !wheel && !motion;
     if (this.mode !== 'tabs' && (this.mode !== 'page' || !this.tab)) return;
-    if (this.mode === 'page' && this.hidden && pressed) this.front();
     if (this.term.bar && py < cellH && !this.held) {
       const act = wheel ? null : actAt(this.parts, Math.floor(px / cellW));
       this.setHot(act);
@@ -1336,13 +1148,28 @@ export class Viewer {
     }
     this.setHot(null);
     if (this.mode === 'tabs') return this.onTabsMouse(ev, py, wheel, pressed);
+    // The line over a tab: its buttons, and the rest of it gives the tab the keyboard.
+    const title = this.held ? null : this.titles.find((t) => t.row === Math.floor(py / cellH) && px >= t.col0 * cellW && px < (t.col0 + t.cols) * cellW);
+    if (title) {
+      const act = pressed && (ev.b & 3) === 0 ? actAt(title.parts, Math.floor(px / cellW) - title.col0) : null;
+      if (act) { if (this.edit) { this.edit = null; this.drawBar(); } this.act(act, null, this.zoom && act.startsWith('focus') ? null : title.screen); }
+      return;
+    }
+    // A drag stays the tab's it began in; anything else is for the tab under the mouse.
+    const s = this.held ? this.heldIn : this.screens.find((x) => x.holds(px, py));
+    if (!s?.tab) return;
+    if (pressed) {
+      this.touched(s);
+      if (s.hidden) s.front();
+      this.focus(s);
+    }
     // A click on the page while an address is typed leaves the field, as it does in a browser.
     if (this.edit) { if (pressed) { this.edit = null; this.drawBar(); } return; }
-    if (!this.geom || !this.tab.view) return;
-    if (pressed && this.resend) { this.resend = false; this.drawBar(); }
-    const sid = this.tab.sid;
-    const at = toPage(px, py, { ...this.geom, cssW: this.tab.view.w, cssH: this.tab.view.h }, this.term);
+    const at = s.at(px, py);
+    if (!at) return;
+    if (pressed) s.dontResend();
     const modifiers = (ev.b & 4 ? 8 : 0) | (ev.b & 8 ? 1 : 0) | (ev.b & 16 ? 2 : 0);
+    const sid = s.sid;
     const send = (params) => { if (params.type !== 'mouseMoved') this.debug?.('mouse', params.type, at.x, at.y, at.inside); return this.cdp.send('Input.dispatchMouseEvent', { x: at.x, y: at.y, modifiers, ...params }, sid).catch((e) => this.debug?.('mouse refused', e.message)); };
     if (wheel) {
       if (!at.inside) return;
@@ -1362,13 +1189,15 @@ export class Viewer {
     if (ev.release) {
       if (!(this.held & MASK[button])) return;
       this.held &= ~MASK[button];
+      if (!this.held) this.heldIn = null;
       return void send({ type: 'mouseReleased', button, buttons: this.held, clickCount: this.lastClick.count || 1 });
     }
     if (!at.inside) return;
     const now = Date.now(), last = this.lastClick;
-    const again = last.button === button && now - last.t < 400 && Math.abs(last.x - at.x) < 6 && Math.abs(last.y - at.y) < 6;
-    this.lastClick = { t: now, x: at.x, y: at.y, button, count: again ? (last.count % 3) + 1 : 1 };
+    const again = last.button === button && last.on === s && now - last.t < 400 && Math.abs(last.x - at.x) < 6 && Math.abs(last.y - at.y) < 6;
+    this.lastClick = { t: now, x: at.x, y: at.y, button, on: s, count: again ? (last.count % 3) + 1 : 1 };
     this.held |= MASK[button];
+    this.heldIn = s;
     send({ type: 'mousePressed', button, buttons: this.held, clickCount: this.lastClick.count });
   }
 
@@ -1383,20 +1212,30 @@ export class Viewer {
 
   onBarClick(act) {
     // The bar is asking a question (send the form again? close the tab?): a click beside its buttons says no.
-    if (this.resend && act !== 'resend-yes') { this.resend = false; return this.drawBar(); }
+    if (act !== 'resend-yes' && this.mode === 'page' && this.here?.dontResend()) return;
     if (this.mode === 'tabs' && this.closing && act !== 'close-yes') { this.closing = null; return this.drawBar(); }
     if (act) this.act(act);
   }
 
   // ------------------------------------------------------------------ the list of tabs
 
+  /** Chrome's tabs, those that need the person first, then those with news. */
+  async listed() {
+    const rank = (t) => (this.screenOf(t.targetId)?.calling ? 0 : this.news.has(t.targetId) ? 1 : 2);
+    return (await this.pages()).map((t, i) => ({ t, i, r: rank(t) })).sort((a, b) => a.r - b.r || a.i - b.i).map((x) => x.t);
+  }
+
   async showTabs(note = '') {
+    if (this.offline) return;
     this.mode = 'tabs';
     this.closing = null;
     this.edit = null;
     this.message = note;
-    this.tabs = await this.pages();
-    const at = this.tabs.findIndex((t) => t.targetId === this.tab?.targetId);
+    this.tabs = await this.listed();
+    // Something was shown while Chrome was asked for them.
+    if (this.mode !== 'tabs') return;
+    const calling = this.tabs.findIndex((t) => this.screenOf(t.targetId)?.calling && t.targetId !== this.tab?.targetId);
+    const at = calling >= 0 ? calling : this.tabs.findIndex((t) => t.targetId === this.tab?.targetId);
     this.sel = at >= 0 ? at : Math.min(this.sel, Math.max(0, this.tabs.length - 1));
     this.draw();
   }
@@ -1406,41 +1245,44 @@ export class Viewer {
     this.tabsTimer = setTimeout(async () => {
       if (this.mode !== 'tabs') return;
       const keep = this.tabs[this.sel]?.targetId;
-      try { this.tabs = await this.pages(); } catch { return; }
+      try { this.tabs = await this.listed(); } catch { return; }
       const at = this.tabs.findIndex((t) => t.targetId === keep);
       this.sel = at >= 0 ? at : Math.min(this.sel, Math.max(0, this.tabs.length - 1));
       if (this.mode === 'tabs') this.draw();
     }, 150);
   }
 
-  async openSelected() {
-    const t = this.tabs[this.sel];
-    if (!t) return;
-    if (t.targetId === this.tab?.targetId) { this.mode = 'page'; this.w('\x1b[2J'); this.draw(); return this.cast(); }
-    try { await this.attach(t.targetId); } catch (e) { await this.showTabs(e.message); }
-  }
-
   onTabsKey(ev) {
     if (ev.type !== 'key') return;
-    const n = this.tabs.length;
+    const n = this.tabs.length, t = this.tabs[this.sel];
     // Closing a tab is closing it in the person's real Chrome, with whatever was unsaved in it: x asks, x again does.
     if (this.closing) {
       const id = this.closing;
       this.closing = null;
-      if (ev.name === 'x' && this.tabs[this.sel]?.targetId === id) { this.drawBar(); return void this.cdp.send('Target.closeTarget', { targetId: id }).catch(() => {}); }
+      if (ev.name === 'x' && t?.targetId === id) { this.drawBar(); return void this.cdp.send('Target.closeTarget', { targetId: id }).catch(() => {}); }
       this.drawBar();
       if (ev.name === 'x' || ev.name === 'Escape') return;
     }
     if (ev.name === 'ArrowUp' || ev.name === 'k') this.sel = Math.max(0, this.sel - 1);
     else if (ev.name === 'ArrowDown' || ev.name === 'j') this.sel = Math.min(n - 1, this.sel + 1);
-    else if (ev.name === 'Enter') return void this.openSelected();
+    else if (ev.name === 'Enter') return t ? void this.pick(t.targetId) : undefined;
+    else if (ev.name === 's') return t ? this.beside(t) : undefined;
+    else if (ev.name === 'z') { if (this.screens.length > 1) { this.zoom = !this.zoom; this.backToPage(); } return; }
     else if (ev.name === 'n') return this.act('newtab');
-    else if (ev.name === 'x' && this.tabs[this.sel]) { this.closing = this.tabs[this.sel].targetId; return this.drawBar(); }
+    else if (ev.name === 'x' && t) { this.closing = t.targetId; return this.drawBar(); }
     else if (ev.name === 'q') return this.quit();
     else if (ev.name === 'Escape' || (ev.ctrl && ev.name === 't')) return this.backToPage();
     else return;
     this.sel = Math.max(0, this.sel);
     this.draw();
+  }
+
+  /** `s` in the list: that tab beside the ones the pane shows; one it shows already is taken out. */
+  beside(t) {
+    const s = this.screenOf(t.targetId);
+    if (!s) return void this.pick(t.targetId, true);
+    // The only one is what the pane shows: it is not taken out, the page is.
+    if (this.screens.length > 1) this.leave(s).then(() => this.showTabs()).catch(() => {});
   }
 
   onTabsMouse(ev, py, wheel, pressed) {
@@ -1452,6 +1294,6 @@ export class Viewer {
     if (!pressed || (ev.b & 3) !== 0) return;
     this.closing = null;
     const row = Math.floor(py / this.term.cellH) - 2 + (this.tabTop || 0);
-    if (row >= 0 && row < this.tabs.length) { this.sel = row; this.openSelected(); }
+    if (row >= 0 && row < this.tabs.length) { this.sel = row; this.pick(this.tabs[row].targetId); }
   }
 }

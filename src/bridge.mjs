@@ -9,12 +9,10 @@ import fs from 'node:fs';
 import net from 'node:net';
 import path from 'node:path';
 import { ExtHub, listExtHosts } from './ext-hub.mjs';
-import { ours } from './panes.mjs';
+import { BRIDGE, ours } from './panes.mjs';
 import { chromeWsUrl, errPath, pidPath, socketPath } from './paths.mjs';
+import { lineReader } from './util.mjs';
 import { WsClient } from './ws.mjs';
-
-/** What a bridge's command line has, to tell its pid from a number some other program got later. */
-export const BRIDGE = 'chrome-pane.mjs bridge';
 
 /**
  * One bridge at a time: the pid file is made only if there is none, which the system decides
@@ -47,8 +45,26 @@ export function probeSocket(sock) {
   });
 }
 
-export async function canConnect(sock) {
-  return (await probeSocket(sock)) === 'open';
+// A message of more bytes than this is passed on as the bytes it came in, when its two ends
+// say whose it is: opening and writing out again a picture or a page's whole tree is the work.
+const LARGE = 16384;
+// What a viewer that stopped reading may have waiting for it before it is let go: the bridge
+// is everyone's, and must not grow without end for one program that hangs.
+const STUCK = 256 * 1024 * 1024;
+const NEWLINE = Buffer.from('\n');
+
+/**
+ * Whose a message of Chrome's is, read from its first and last bytes only: { id, rest } for an
+ * answer (`rest`: where what follows the id begins), { sessionId } for an event of a tab, or
+ * null when they don't say. A quote inside a text is written \", so these bare ones are the
+ * message's own, and one closing brace after the session means it is not a part of the params.
+ */
+export function endsOf(bytes) {
+  const answer = /^\{"id":(\d+),/.exec(bytes.toString('latin1', 0, 32));
+  if (answer) return { id: Number(answer[1]), rest: answer[0].length };
+  if (!bytes.toString('latin1', 0, 10).startsWith('{"method":')) return null;
+  const event = /,"sessionId":"([0-9A-Za-z-]+)"\}$/.exec(bytes.toString('latin1', Math.max(0, bytes.length - 80)));
+  return event ? { sessionId: event[1] } : null;
 }
 
 /**
@@ -155,7 +171,16 @@ export async function runBridge(opts = {}) {
     raiseChrome(url, () => state === 'waiting' && !stopping);
   }
 
-  const tell = (c, o) => { if (c && !c.destroyed) c.write(JSON.stringify(o) + '\n'); };
+  /** Writes one message to a viewer or a command: as text, or as the pieces of bytes it is made of. */
+  function pass(c, ...pieces) {
+    if (!c || c.destroyed) return;
+    if (c.writableLength > STUCK) { log('a viewer stopped reading: let go'); c.destroy(); return; }
+    c.cork();
+    for (const p of pieces) c.write(p);
+    c.write(NEWLINE);
+    c.uncork();
+  }
+  const tell = (c, o) => pass(c, JSON.stringify(o));
   const news = () => (state === 'ready'
     ? { bridge: 'ready', product, transport: target.kind }
     : state === 'closed' ? { bridge: 'closed', reason } : { bridge: 'waiting', transport: target.kind });
@@ -214,25 +239,16 @@ export async function runBridge(opts = {}) {
     clients.add(c);
     clearTimeout(idleTimer);
     if (state === 'waiting' && raised && clients.size === 1 && Date.now() - lastRaised > 5000) nudge();
-    c.setEncoding('utf8');
     c.sessions = new Set();
     tell(c, news());
-    let buf = '';
-    c.on('data', (d) => {
-      buf += d;
-      let nl;
-      while ((nl = buf.indexOf('\n')) >= 0) {
-        const line = buf.slice(0, nl); buf = buf.slice(nl + 1);
-        if (!line.trim()) continue;
-        let msg;
-        try { msg = JSON.parse(line); } catch { continue; }
-        if (typeof msg.method !== 'string') continue;
-        if (msg.method === 'ChromePane.status') { handleInternal(c, msg); continue; }
-        if (state === 'ready') {
-          if (!handleInternal(c, msg)) toChrome(c, msg);
-        } else if (state === 'waiting') waiting.push([c, msg]);
-      }
-    });
+    c.on('data', lineReader((line) => {
+      let msg;
+      try { msg = JSON.parse(line.toString('utf8')); } catch { return; }
+      if (typeof msg?.method !== 'string') return;
+      if (msg.method === 'ChromePane.status') handleInternal(c, msg);
+      else if (state === 'ready') { if (!handleInternal(c, msg)) toChrome(c, msg); }
+      else if (state === 'waiting') waiting.push([c, msg]);
+    }));
     const gone = () => {
       if (!clients.delete(c)) return;
       // What this viewer attached goes back to how Chrome had it.
@@ -253,7 +269,7 @@ export async function runBridge(opts = {}) {
     ws = new ExtHub(target.hosts, opts);
   } else {
     log('connecting to', url.replace(/\/devtools\/.*/, '/…'));
-    ws = new WsClient(url);
+    ws = new WsClient(url, { bytes: true });
     // A headless or already-allowed Chrome connects immediately; only raise Chrome if the handshake
     // stays open waiting on the person's approval.
     nudgeTimer = setTimeout(nudge, 400);
@@ -270,7 +286,19 @@ export async function runBridge(opts = {}) {
     armIdle();
   });
   ws.on('message', (data) => {
-    const text = typeof data === 'string' ? data : data.toString('utf8');
+    // Chrome's own connection gives bytes, the extension's text.
+    if (typeof data === 'string') data = Buffer.from(data);
+    if (data.length > LARGE) {
+      const ends = endsOf(data);
+      if (ends?.sessionId) return pass(sessions.get(ends.sessionId), data);
+      const p = ends && pending.get(ends.id);
+      // Only an answer nothing here has to look into.
+      if (p?.client && !p.detaches && p.method !== 'Target.attachToTarget') {
+        pending.delete(ends.id);
+        return pass(p.client, `{"id":${JSON.stringify(p.id)},`, data.subarray(ends.rest));
+      }
+    }
+    const text = data.toString('utf8');
     let m;
     try { m = JSON.parse(text); } catch { return; }
     if (m.id !== undefined) {
@@ -293,14 +321,14 @@ export async function runBridge(opts = {}) {
       tell(p.client, m);
       return;
     }
-    if (m.sessionId) { const c = sessions.get(m.sessionId); if (c && !c.destroyed) c.write(text + '\n'); return; }
+    if (m.sessionId) return pass(sessions.get(m.sessionId), data);
     if (m.method === 'Target.detachedFromTarget') {
       const c = sessions.get(m.params.sessionId);
       sessions.delete(m.params.sessionId);
-      if (c) { c.sessions.delete(m.params.sessionId); if (!c.destroyed) c.write(text + '\n'); }
+      if (c) { c.sessions.delete(m.params.sessionId); pass(c, data); }
       return;
     }
-    for (const c of clients) c.write(text + '\n');
+    for (const c of clients) pass(c, data);
   });
   ws.on('close', (ev) => {
     log(`ws close code=${ev.code} clean=${ev.wasClean}${ev.reason ? ` reason=${JSON.stringify(ev.reason)}` : ''}`);

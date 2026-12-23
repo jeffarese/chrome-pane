@@ -6,6 +6,7 @@ import net from 'node:net';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { errPath, logPath, socketPath } from './paths.mjs';
+import { lineReader } from './util.mjs';
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
@@ -23,6 +24,13 @@ function readRecentError(since) {
     if (data && typeof data.message === 'string' && data.at >= since - 50) return data.message;
   } catch {}
   return null;
+}
+
+/** Whether something answers at that socket. */
+export async function canConnect(sock) {
+  const { socket } = await open(sock);
+  socket?.destroy();
+  return Boolean(socket);
 }
 
 function startBridge(opts) {
@@ -81,16 +89,7 @@ export class Cdp extends EventEmitter {
     this.state = 'connecting';   // until the bridge says: waiting (for Chrome's approval), ready or closed
     this.reason = null;
     this.transport = null;
-    socket.setEncoding('utf8');
-    let buf = '';
-    socket.on('data', (d) => {
-      buf += d;
-      let nl;
-      while ((nl = buf.indexOf('\n')) >= 0) {
-        const line = buf.slice(0, nl); buf = buf.slice(nl + 1);
-        if (line) this.handle(line);
-      }
-    });
+    socket.on('data', lineReader((line) => this.handle(line.toString('utf8'))));
     const end = () => {
       if (this.closed) return;
       this.closed = true;

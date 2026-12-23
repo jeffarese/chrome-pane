@@ -15,17 +15,17 @@ import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { canConnect } from './bridge.mjs';
+import { canConnect, connect } from './cdp.mjs';
 import { listExtHosts } from './ext-hub.mjs';
-import { connect } from './cdp.mjs';
 import { hostOf } from './hosts.mjs';
 import { keyCalls } from './keys.mjs';
-import { listPanes, ours, pushAct, readBefore, readDoc, writeAsk, writeBefore, writeDoc, writeNote } from './panes.mjs';
+import { askNeed, isThere, lastNeed, listPanes, ours, pushAct, readBefore, readDoc, stopWaiting, writeAsk, writeBefore, writeDoc, writeNeed, writeNote } from './panes.mjs';
 import { chromeProfile, logPath, socketPath, stateDir } from './paths.mjs';
+import { MOST } from './split.mjs';
 import { clean, oneLine, pngSize } from './util.mjs';
 
 export const VERBS = new Set(['open', 'attach', 'snapshot', 'find', 'read', 'click', 'hover', 'fill', 'type', 'press', 'select', 'check', 'uncheck',
-  'scroll', 'wait', 'back', 'forward', 'reload', 'batch', 'shot', 'eval', 'dialog', 'done', 'close', 'show']);
+  'scroll', 'wait', 'back', 'forward', 'reload', 'batch', 'shot', 'eval', 'dialog', 'done', 'close', 'show', 'tab', 'ask']);
 const ACTS = new Set(['click', 'hover', 'fill', 'type', 'press', 'select', 'check', 'uncheck', 'scroll', 'wait']);
 const TYPING = new Set(['fill', 'type', 'press']);
 
@@ -42,16 +42,22 @@ class Stale extends Fail {}
 class NotThere extends Fail {}
 /** The page stopped at an alert or a question: nothing in it answers until that is answered. */
 class DialogOpen extends Fail {}
+/** A field only the person may type in: they are asked to, in the pane. `asks`: with these words. */
+class Theirs extends Fail {
+  constructor(message, asks) { super(message); this.asks = asks; }
+}
 
 // Outside a multiplexer `open` works in a hidden tab: there is no pane to open there.
 const noPane = () => (hostOf()
   ? `No Chrome pane in this ${hostOf().name} tab. Run: chrome-pane open <url>`
   : 'No Chrome pane here. Run: chrome-pane open <url> (it works in a hidden tab of Chrome)');
+const OLDER = 'The pane here runs an older chrome-pane, which shows one tab and no requests. The person can quit it with Ctrl+Q; then chrome-pane open <url> opens a new one.';
+const GONE = 'Your tab is not in the pane any more: it was taken out, or closed. chrome-pane open <url> opens another one beside those the pane shows; chrome-pane tab lists them (the person\'s, or another agent\'s), and tab <n> takes one of them to act on.';
 const ASK_ALLOW = 'Chrome is asking the person to allow the connection (its “Allow remote debugging?” prompt, on the computer Chrome runs on). Once they have, run the command again.';
 
 // ---------------------------------------------------------------- arguments
 
-const FLAGS = new Set(['all', 'text', 'urls', 'table', 'idle', 'png', 'json', 'resend', 'hidden', 'active']);
+const FLAGS = new Set(['all', 'text', 'urls', 'table', 'idle', 'png', 'json', 'resend', 'hidden', 'active', 'beside']);
 const VALUES = new Set(['in', 'role', 'from', 'timeout', 'gone', 'url', 'scale', 'out', 'socket', 'user-data-dir', 'profile', 'session', 'tab', 'transport']);
 
 function parse(argv) {
@@ -312,6 +318,8 @@ const SECRET = /(^|\s)(cc-|one-time-code|\S*password)/;
 // password shown as text by a "show" button).
 const SECRET_NAME = /passw|pwd|card.?num|cc.?(num|csc|cvc|cvv)|(^|[^a-z])(cvc|cvv|csc|otp)([^a-z]|$)|security.?code|one.?time/;
 const NOT_OURS = 'holds a password, a code or a card: ask the person to type it in the pane';
+
+const ASKED = 'The pane asks them to; chrome-pane ask "<what to do>" waits until they have';
 
 const prop = (n, name) => n.properties?.find((p) => p.name === name)?.value?.value;
 const quote = (s, max = 80) => { s = String(s ?? '').replace(/\s+/g, ' ').trim(); return JSON.stringify(s.length > max ? `${s.slice(0, max - 1)}…` : s); };
@@ -779,8 +787,8 @@ async function notSecret(tab) {
     const say = (k) => (e.getAttribute(k) ?? '').toLowerCase();
     return e.type === 'password' || new RegExp(rule).test(say('autocomplete')) || new RegExp(names).test(`${say('name')} ${say('id')}`) ? 'secret' : null;
   }, SECRET.source, SECRET_NAME.source);
-  if (what === 'secret') throw new Fail(`the focused field ${NOT_OURS}`);
-  if (what === 'frame') throw new Fail('the focused field is inside a frame of another site, which may be a payment or sign-in form: ask the person to type there, in the pane');
+  if (what === 'secret') throw new Theirs(`the focused field ${NOT_OURS}`, 'Type what the selected field asks for: an agent may not.');
+  if (what === 'frame') throw new Theirs('the focused field is inside a frame of another site, which may be a payment or sign-in form: ask the person to type there, in the pane', 'Fill in the selected field: an agent may not type in it.');
 }
 
 /** One action. Resolves to the line that says what was done. */
@@ -816,7 +824,7 @@ async function act(tab, cap, verb, a) {
     if (a._.length < 2) throw new Fail('fill needs a ref (or a name) and a text');
     const [id, ref] = await needRef(true);
     const text = a._.slice(1).join(' ');
-    if (cap?.secret.has(id)) throw new Fail(`${ref} ${NOT_OURS}`);
+    if (cap?.secret.has(id)) throw new Theirs(`${ref} ${NOT_OURS}`, `Type${named(id) || ' what this field asks for'} here: an agent may not.`);
     const kind = await tab.on(id, function () {
       if (this.tagName === 'SELECT') return 'select';
       if (this.disabled || this.readOnly) return 'locked';
@@ -1086,8 +1094,93 @@ function paneList(opts = {}) {
   return { host: host ?? null, panes };
 }
 
+/** This agent's terminal, by which a pane tells whose each of its tabs is; '' outside a multiplexer. */
+const me = () => hostOf()?.self(process.env) ?? '';
+
+/**
+ * A pane as this agent sees it: the tab its commands act on there, and that tab's dialog, of the
+ * several it may show. `own`: it opened or picked that one. `gone`: it had one, which left the
+ * pane: then none of the others is meant.
+ */
+function asMine(pane) {
+  if (!pane?.tabs) return pane;
+  const mine = pane.owners?.[me()];
+  const tab = pane.tabs.find((t) => t.id === (mine === undefined ? pane.targetId : mine));
+  if (!tab) return mine === undefined ? pane : { ...pane, targetId: null, dialog: null, posted: false, gone: true };
+  return { ...pane, targetId: tab.id, dialog: tab.dialog, posted: tab.posted, own: mine !== undefined };
+}
+
 /** The pane whose tab to act on: the one of this tab of Herdr, Rex or Tern, else the pane used last. */
-const paneHere = (opts) => paneList(opts).panes[0] ?? null;
+const paneHere = (opts) => asMine(paneList(opts).panes[0] ?? null);
+const samePane = (pane) => asMine(listPanes().find((p) => p.pid === pane.pid));
+
+/** Opens the address in a new tab beside the ones the pane shows. From then on it is the one this agent acts on. */
+async function openBeside(pane, url) {
+  if (pane.hidden) throw new Fail('The tab here is hidden, with no pane to show another one beside it: chrome-pane show opens the pane first');
+  if (!pane.tabs) throw new Fail(OLDER, 2);
+  if (pane.tabs.length >= MOST) throw new Fail(`The pane shows ${MOST} tabs, the most it can: chrome-pane close takes yours out, chrome-pane tab lists them`);
+  pushAct(pane.pid, 'agent', { do: 'open', url, by: me() });
+  for (let i = 0; i < 200; i++) {
+    await sleep(50);
+    const now = samePane(pane);
+    if (!now) throw new Fail('the pane was closed', 2);
+    if (now.targetId && now.targetId !== pane.targetId && !pane.tabs.some((t) => t.id === now.targetId)) return now.targetId;
+  }
+  throw new Fail('the pane did not open the tab');
+}
+
+/** The tabs the pane shows, or with `want` (a number of that list, or words of a title or address) the one to act on from now on. */
+async function chooseTab(o, pane, want) {
+  if (!pane) throw new Fail(noPane(), 2);
+  if (pane.hidden) return 'There is one tab, hidden: yours.';
+  if (!pane.tabs) throw new Fail(OLDER, 2);
+  const cdp = await bridge(o);
+  let infos;
+  try { ({ targetInfos: infos } = await cdp.send('Target.getTargets')); } finally { cdp.close(); }
+  const tabs = pane.tabs.map((t) => ({ ...t, ...infos.find((x) => x.targetId === t.id) }));
+  const line = (t) => `${tabs.indexOf(t) + 1} ${quote(t.title || '(untitled)', 60)} ${String(t.url ?? '').slice(0, 100)}`;
+  if (!want) return tabs.map((t) => `${line(t)}${t.id === pane.targetId ? `  (${pane.own ? 'yours: ' : ''}your commands act on it)` : ''}${t.dialog ? '  (stopped at a dialog)' : ''}`).join('\n');
+  const hits = /^\d+$/.test(want) ? [tabs[want - 1]].filter(Boolean) : tabs.filter((t) => `${t.title} ${t.url}`.toLowerCase().includes(want.toLowerCase()));
+  if (hits.length !== 1) throw new Fail(`${hits.length ? `${hits.length} tabs of the pane have` : 'no tab of the pane is'} ${want}. It shows:\n${(hits.length ? hits : tabs).map(line).join('\n')}`);
+  pushAct(pane.pid, 'agent', { do: 'use', tab: hits[0].id, by: me() });
+  for (let i = 0; i < 60; i++) {
+    if (samePane(pane)?.targetId === hits[0].id) return `your commands act on tab ${line(hits[0])} now`;
+    await sleep(50);
+  }
+  throw new Fail('the pane did not answer');
+}
+
+/**
+ * Asks something of the person in the tab (a password to type, a purchase to confirm), and
+ * waits until they have done it: the pane marks the tab and says what is asked, with a Done
+ * button. Asked again with the same words, it goes on waiting.
+ */
+async function askPerson(o, pane, out) {
+  const text = o._.join(' ').trim();
+  if (!text) throw new Fail('ask needs what the person is to do: ask "Sign in, then press Done"');
+  if (o.timeout !== undefined && !(Number(o.timeout) > 0)) throw new Fail('--timeout takes seconds: a number above 0 (600 at most)');
+  if (!pane?.targetId) throw new Fail(noPane(), 2);
+  if (pane.hidden) throw new Fail('The person does not see a hidden tab: chrome-pane show opens it in a pane, then ask');
+  if (!pane.tabs) throw new Fail(OLDER, 2);
+  const id = pane.targetId, limit = Math.min(600, Number(o.timeout) || 90) * 1000, start = Date.now();
+  writeNote(id, null);
+  const { at } = askNeed(id, text, limit);
+  for (let missed = 0; ; await sleep(200)) {
+    const need = lastNeed(id);
+    if (need?.at === at && need.doneAt) { writeNeed(id, null); break; }
+    if (need?.at !== at) throw new Fail('nobody said that it is done: another command took the request back (done, open or close in that tab), or asked something else');
+    // The tab was closed, or taken out of the pane: nobody will answer. Not while the pane shows
+    // a window that its page opened, which has its place until it closes (a sign-in).
+    const there = listPanes().find((p) => p.pid === pane.pid)?.tabs?.some((t) => t.id === id || t.backTo === id);
+    missed = there ? 0 : missed + 1;
+    if (missed > 15) { writeNeed(id, null); throw new Fail('the pane does not show that tab any more', 2); }
+    if (Date.now() - start > limit) {
+      stopWaiting(id);
+      throw new Fail(`the person has not said yet that it is done, after ${limit / 1000} s. The pane goes on asking: the same command waits again, chrome-pane done takes it back`);
+    }
+  }
+  out(`the person did it (after ${Math.round((Date.now() - start) / 1000)} s)`);
+}
 
 async function bridge(o, { autostart = false } = {}) {
   if (!autostart && !(await canConnect(o.socket || socketPath()))) throw new Fail(noPane(), 2);
@@ -1129,7 +1222,8 @@ function hostOpenEnv(o) {
 
 /**
  * Opens the pane (it starts the bridge and shows the address) and waits for it to say which tab
- * it shows. `hidden`, or with no multiplexer to open a pane in: a hidden tab instead.
+ * it shows: { targetId, fresh } (`fresh` false: maybe a tab the pane had, and not the address).
+ * `hidden`, or with no multiplexer to open a pane in: a hidden tab instead.
  */
 async function openPaneAt(url, o = {}) {
   // A pane that is there but shows no tab (its list of tabs, or it waits for Chrome's prompt)
@@ -1144,7 +1238,8 @@ async function openPaneAt(url, o = {}) {
   const hidden = !idle && ((o.profile && !extConnected) || o.hidden || /^(1|true|yes)$/i.test(process.env.CHROME_PANE_HIDDEN ?? '') || !host);
   let match, opened = false;
   if (idle) {
-    if (idle.state !== 'waiting') writeAsk(`pane-${idle.pid}`, { open: url });
+    // One that is not connected yet opens it then, if it has no tabs to show again.
+    writeAsk(`pane-${idle.pid}`, { open: url });
     match = (list) => list.find((p) => p.pid === idle.pid);
   } else if (hidden) {
     match = startHolder(url, o);
@@ -1170,7 +1265,11 @@ async function openPaneAt(url, o = {}) {
     await sleep(100);
     const pane = match(listPanes({ all: true, session }));
     if (pane) seenPane = true;
-    if (pane?.targetId) return pane.targetId;
+    if (pane?.targetId) {
+      // Opened by this agent, so its own: whatever tabs the person puts beside it are not.
+      if (pane.tabs) pushAct(pane.pid, 'agent', { do: 'use', tab: pane.targetId, by: me() });
+      return { targetId: pane.targetId, fresh: !idle?.state };
+    }
     if (pane?.hidden && pane.lost) throw new Fail(`The hidden tab did not open: ${pane.lost}`, 2);
     // If the holder exited before opening a tab, fail immediately instead of waiting out the timer.
     if (hidden && seenPane && !pane) throw new Fail(`The hidden tab exited before opening (see ${logPath()}).`, 2);
@@ -1210,14 +1309,20 @@ async function attachExistingTab(query, o = {}) {
     cdp.close();
   }
   const session = sessionOf(o);
-  const { host, panes: [existing] } = paneList({ all: true, session });
+  const { host, panes: [first] } = paneList({ all: true, session }), existing = asMine(first ?? null);
   const wantHidden = Boolean(o.hidden || /^(1|true|yes)$/i.test(process.env.CHROME_PANE_HIDDEN ?? '') || !host);
   if (existing && !existing.hidden && !o.hidden) {
-    if (existing.targetId === hit.targetId) return hit.targetId;
-    pushAct(existing.pid, 'show', hit.targetId);
+    const there = existing.tabs?.some((t) => t.id === hit.targetId);
+    if (existing.targetId === hit.targetId && (existing.own || !existing.tabs)) return hit.targetId;
+    // The pane puts it in the place of this agent's tab, or beside those of others.
+    const beside = Boolean(o.beside) || existing.gone || (existing.tabs?.length > 1 && !existing.own);
+    if (existing.tabs && !there && beside && existing.tabs.length >= MOST) throw new Fail(`The pane shows ${MOST} tabs, the most it can: chrome-pane tab lists them`);
+    const ask = existing.tabs ? ['agent', { do: 'attach', tab: hit.targetId, beside, by: me() }] : ['show', hit.targetId];
     for (let i = 0; i < 100; i++) {
+      // Asked again now and then: a pane that is only just connecting to Chrome does not hear it.
+      if (i % 20 === 0) pushAct(existing.pid, ...ask);
       await sleep(100);
-      if (listPanes({ all: true, session }).find((p) => p.pid === existing.pid)?.targetId === hit.targetId) return hit.targetId;
+      if (asMine(listPanes({ all: true, session }).find((p) => p.pid === existing.pid))?.targetId === hit.targetId) return hit.targetId;
     }
     throw new Fail(`The pane did not switch to tab ${hit.targetId}`, 2);
   }
@@ -1241,7 +1346,10 @@ async function attachExistingTab(query, o = {}) {
   for (let i = 0; i < 150; i++) {
     await sleep(100);
     const p = match(listPanes({ all: true, session }));
-    if (p?.targetId === hit.targetId) return hit.targetId;
+    if (p?.targetId === hit.targetId) {
+      if (p.tabs) pushAct(p.pid, 'agent', { do: 'use', tab: hit.targetId, by: me() });
+      return hit.targetId;
+    }
     if (p?.hidden && p.lost) throw new Fail(`Could not attach to tab: ${p.lost}`, 2);
   }
   throw new Fail(`Timed out attaching to Chrome tab ${hit.targetId}`, 2);
@@ -1250,17 +1358,35 @@ async function attachExistingTab(query, o = {}) {
 /**
  * Quits the viewer of this tab's pane, as Ctrl+Q in it would: it gives the tab its own size back
  * and goes, and its multiplexer takes the pane away. The tab stays open in Chrome. With no pane
- * there is nothing to do, which is not a failure: the pane was closed all the same.
+ * there is nothing to do, which is not a failure: the pane was closed all the same. Of a pane
+ * that shows several tabs only this agent's is taken out, unless `all`.
  */
 async function closePane(out, o = {}) {
-  const pane = paneList({ all: true, session: sessionOf(o) }).panes[0];
+  const { all } = o, pane = paneHere({ all: true, session: sessionOf(o) });
   if (!pane) { out('There is no Chrome pane here.'); return 0; }
+  // The other tabs are the person's, or another agent's: only this one's goes.
+  if (pane.gone && !all) { out('Your tab is out of the pane already. (chrome-pane close --all closes the pane, which is in use for other tabs.)'); return 0; }
+  if (pane.tabs?.length > 1 && !all && !pane.own) {
+    out(`The pane shows ${pane.tabs.length} tabs, and you opened none of them: left as they are. (chrome-pane close --all closes the pane.)`);
+    return 0;
+  }
+  if (pane.targetId) writeNeed(pane.targetId, null);
+  if (pane.tabs?.length > 1 && !all) {
+    writeNote(pane.targetId, null);
+    pushAct(pane.pid, 'agent', { do: 'leave', tab: pane.targetId });
+    for (let i = 0; i < 100; i++) {
+      await sleep(50);
+      const now = listPanes().find((p) => p.pid === pane.pid);
+      if (!now?.tabs?.some((t) => t.id === pane.targetId)) { out('Took your tab out of the pane, which still shows the others. The tab stays open in Chrome. (chrome-pane close --all closes the pane.)'); return 0; }
+    }
+    throw new Fail('the pane did not answer');
+  }
   const hidden = Boolean(pane.hidden);
   if (pane.targetId) writeNote(pane.targetId, null);
-  // ours, not only alive: a viewer that has quit may linger as a zombie until its parent reaps it.
-  const alive = () => ours(pane.pid);
-  if (alive()) process.kill(pane.pid, 'SIGTERM');
-  for (let i = 0; i < 60 && alive(); i++) await sleep(50);
+  // Not only its pid: a viewer that has quit may linger as a zombie until its parent reaps it.
+  const alive = () => isThere(pane.pid);
+  if (ours(pane.pid)) process.kill(pane.pid, 'SIGTERM');
+  for (let i = 0; i < 150 && alive(); i++) await sleep(20);
   if (alive()) throw new Fail(`the pane (pid ${pane.pid}) has not closed yet. The person can quit it with Ctrl+Q`);
   // A hidden tab's holder closes the tabs it opened: the person never saw them.
   out(hidden ? 'Closed the hidden tab.' : 'Closed the pane. The tab stays open in Chrome.');
@@ -1297,20 +1423,32 @@ export async function runAgent(verb, argv, io = {}) {
   // What a command prints is mostly the page's own words: never its control codes.
   const say = io.out ?? ((s) => process.stdout.write(`${s}\n`));
   const out = (s) => say(clean(s));
-  let cdp = null, tab = null;
+  let cdp = null, tab = null, session = null;
+  // The pane marks the tab and says what the person is to type in it. (Not a hidden tab, which
+  // has nobody to tell, nor an older viewer.) Resolves to what the agent is told of that.
+  const theirs = (e) => {
+    if (!tab || !paneHere({ session })?.tabs) return '';
+    writeNeed(tab.targetId, e.asks);
+    return `. ${ASKED}`;
+  };
   try {
     const o = parse(argv);
     const isAttach = verb === 'attach' || (verb === 'open' && Boolean(o.tab || o.active));
     if (verb === 'open' && !isAttach) o.address = webAddress(o._[0]);
-    const session = sessionOf(o);
-    const pane = paneHere({ session });
+    session = sessionOf(o);
+    let pane = paneHere({ session });
+    // Its tab may be on its way from one page to another (a window it opened has closed).
+    if (pane?.gone) { await sleep(400); pane = paneHere({ session }); }
+    if (pane?.gone && !isAttach && !['open', 'close', 'tab', 'done', 'show'].includes(verb)) throw new Fail(GONE, 2);
+    if (o.beside && verb !== 'open' && !isAttach) throw new Fail('--beside goes with open or attach only');
     if (o.profile && verb !== 'open' && verb !== 'attach') throw new Fail('--profile goes with open or attach only');
     if (o.profile && verb === 'open' && !isAttach && pane) throw new Fail(`A ${pane.hidden ? 'hidden tab' : 'pane'} is open here already: chrome-pane close, then open --profile`, 2);
     let targetId = pane?.targetId ?? null;
     let fresh = false;
     const note = (text) => writeNote(targetId, text);
-    if (verb === 'done') { if (targetId) note(null); return 0; }
+    if (verb === 'done') { if (targetId) { note(null); writeNeed(targetId, null); } return 0; }
     if (verb === 'close') return await closePane(out, o);
+    if (verb === 'tab') { out(await chooseTab(o, pane, o._.join(' '))); return 0; }
     if (verb === 'show') return await showPane(out, o);
     if (isAttach) {
       const query = o.tab ?? o._.join(' ');
@@ -1330,7 +1468,7 @@ export async function runAgent(verb, argv, io = {}) {
       let answered = false;
       for (let i = 0; i < 160 && !answered; i++) {
         await sleep(25);
-        answered = !listPanes().find((p) => p.pid === pane.pid)?.dialog;
+        answered = !samePane(pane)?.dialog;
       }
       if (!answered) {
         writeAsk(targetId, null);
@@ -1355,20 +1493,39 @@ export async function runAgent(verb, argv, io = {}) {
       } catch (e) { if (e instanceof DialogOpen) out(e.message); }
       return 0;
     }
-    if (pane?.dialog) throw new DialogOpen(dialogLine(pane.dialog));
-    if (!targetId) {
+    // A tab beside one that stopped at a dialog opens all the same.
+    if (pane?.dialog && !o.beside) throw new DialogOpen(dialogLine(pane.dialog));
+    if (verb === 'ask') {
+      await askPerson(o, pane, out);
+      // What they did is on the page: here is the one there is now.
+      const now = samePane(pane);
+      if (now?.targetId !== targetId) return 0;
+      cdp = await bridge(o);
+      tab = await Tab.attach(cdp, targetId);
+      await tab.track();
+      tab.loading = await tab.run(function () { return document.readyState !== 'complete'; }).catch(() => false);
+      await settle(tab, { load: 20000, answers: 3000, others: 0, least: 0 });
+      out(await report(tab, null, { whole: true }));
+      return 0;
+    }
+    if ((o.beside && targetId) || pane?.gone) {
+      targetId = await openBeside(pane, o.address);
+      fresh = true;
+    } else if (!targetId) {
       if (verb !== 'open') {
         const gone = paneList({ all: true, session }).panes.find((p) => p.hidden && p.lost);
         throw new Fail(gone ? `${gone.lost} Run: chrome-pane open <url>` : noPane(), 2);
       }
-      targetId = await openPaneAt(o.address, o);
-      fresh = true;
+      ({ targetId, fresh } = await openPaneAt(o.address, o));
     }
     cdp = await bridge(o);
     tab = await Tab.attach(cdp, targetId);
+    if (verb === 'open' && !fresh && !pane?.targetId) fresh = (await tab.run(function () { return location.href; }).catch(() => '')) === o.address;
 
     if (verb === 'open' || verb === 'back' || verb === 'forward' || verb === 'reload') {
       note(verb === 'open' ? `open ${o.address}` : verb);
+      // On to another page: what was asked of the person on this one is not needed any more.
+      writeNeed(targetId, null);
       await tab.track();
       if (verb === 'open' && !fresh) {
         tab.loading = true;
@@ -1484,7 +1641,8 @@ export async function runAgent(verb, argv, io = {}) {
         if (e instanceof DialogOpen) { out(`${v} ${a._.join(' ')}: the page opened a dialog`); if (i + 1 < steps.length) out(`stopped: ${steps.length - i - 1} steps not done`); break; }
         if (steps.length === 1) { await tab.run(stillFor, 'stop').catch(() => {}); throw e; }
         failed = e;
-        out(`failed at step ${i + 1} (${v} ${a._.join(' ')}): ${e.message}${i + 1 < steps.length ? `; ${steps.length - i - 1} steps not done` : ''}`);
+        const asked = e instanceof Theirs ? theirs(e) : '';
+        out(`failed at step ${i + 1} (${v} ${a._.join(' ')}): ${e.message}${asked}${i + 1 < steps.length ? `; ${steps.length - i - 1} steps not done` : ''}`);
         break;
       }
     }
@@ -1505,6 +1663,7 @@ export async function runAgent(verb, argv, io = {}) {
       out(`stale: ${e.message}. The page now:${now}`);
       return 1;
     }
+    if (e instanceof Theirs) { out(`chrome-pane: ${e.message}${theirs(e)}`); return 1; }
     out(`chrome-pane: ${e.message}`);
     return e instanceof Fail ? e.code : 1;
   } finally {
